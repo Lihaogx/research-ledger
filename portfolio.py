@@ -1,4 +1,5 @@
 """Read the research structure alongside immutable launch and observation records."""
+from copy import deepcopy
 import json
 import re
 
@@ -98,7 +99,7 @@ def graph(batches, catalog):
         if primary and primary.get("execution_of", {}).get("campaign") == item["id"]:
             for key in ("summary","parts","last_change","velocity"):
                 if key in primary:
-                    item[key] = primary[key]
+                    item[key] = deepcopy(primary[key])
             if "history" in primary:
                 item["history"] = primary["history"]
             item["primary_attempt"] = primary_id
@@ -164,7 +165,9 @@ def prepare(conn, batches, catalog):
         item["summary_source"] = "children"
         item["last_change"] = max(c["last_change"] for c in children)
         item["research"]["progress"] = summary
-        item["research"]["unit"] = "各子任务分别计数"
+        if not item["research"]["unit"] and not item["research"]["scientific_groups"]:
+            item["research"]["unit"] = "各子任务分别计数"
+    return records
 
 
 
@@ -197,12 +200,12 @@ def scientific_progress(batches):
                 task["state"] = "条件未触发" if task.get("condition") else "待执行回报"
             overview.append(task.get("short_title",task["title"]) + "：" + task["state"])
         item["research"]["progress"] = "；".join(overview)
-        item["research"]["unit"] = "E1–E4 四组研究，分别验收"
+        if not item["research"]["unit"]:
+            groups = [task["id"] for task in item["research"]["tasks"]]
+            item["research"]["unit"] = f"{len(groups)} 组研究分别验收（{'、'.join(groups)}）" if groups else ""
 
 
-def enrich(conn, batches, catalog):
-    records = {(row["batch"],row["scope"]):disposition(row)
-               for row in conn.execute("select * from dispositions")}
+def enrich(batches, records):
     by_id = {item["id"]:item for item in batches}
     for item in batches:
         item["disposition"] = records.get((item["id"],""), EMPTY.copy())
@@ -228,7 +231,7 @@ def enrich(conn, batches, catalog):
                 ongoing = child_disposition["visibility"] == "visible" and not child_disposition["resolved"]
                 if unresolved and ongoing and child["summary"]["status"] in {"running","submitted","waiting","registered"}:
                     active_execution += 1
-                if unresolved and ongoing and child["attention"]["reasons"]:
+                if unresolved and ongoing and child["attention"]["reasons"] and child["id"] != item.get("primary_attempt"):
                     own_reasons.append(dict(code="attempt:" + attempt["id"], level=2,
                                             label="执行回合待核对 · " + task["title"], hosts=attempt["host"]))
         item["active_execution"] = active_execution

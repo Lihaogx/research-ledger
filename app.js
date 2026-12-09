@@ -12,6 +12,7 @@ const stateOrder = ["active","attention","pinned","resolved","complete","all","t
 let report;
 let rows = [];
 let loading = false;
+let pendingReload = false;
 let selectedId = "";
 let serial = 0;
 let restoreTo = null;
@@ -89,7 +90,7 @@ function button(label, action, classes = "button") {
 function urlFilters() {
   const url = new URL(location.href);
   const filters = {view:filter === "active" ? "" : filter, project:$("#project").value,
-                   host:$("#host").value, q:$("#search").value.trim(),
+                   host:$("#host").value, q:appliedSearch.trim(),
                    sort:$("#sort").value === defaultSort() ? "" : $("#sort").value,
                    category:$("#category").value, group:$("#group").checked ? "project" : ""};
   for (const [key,value] of Object.entries(filters)) {
@@ -108,10 +109,37 @@ function populateSelect(id, label, values, preferred) {
   if (options.includes(selected)) select.value = selected;
 }
 
+function openDetails(container, selector) {
+  return new Set([...container.querySelectorAll(selector + "[open]")].map(details => details.dataset.key));
+}
+function resourceFresh(source, generatedAt) {
+  const age = Date.parse(generatedAt) - Date.parse(source.resources?.observed_at);
+  return Number.isFinite(age) && age < 300000 && source.freshness === "live";
+}
+function batchHosts(item) {
+  return [...new Set([...item.hosts, ...(item.status_hosts || [])])];
+}
+function gpuCapacity(gpu) {
+  const free = Number.isFinite(gpu.total_mib) && Number.isFinite(gpu.used_mib)
+    ? Math.max(0, gpu.total_mib - gpu.used_mib) : 0;
+  const idle = gpu.processes?.length === 0 && Number.isFinite(gpu.percent) && gpu.percent < 5;
+  return {free, idle, usable:free >= 16384};
+}
+function capacityLabel(idle, count, usable) {
+  return `空闲 ${idle}/${count} 张 · ≥16 GiB 可用 ${usable} 张`;
+}
+function updateServerFilter() {
+  for (const card of document.querySelectorAll(".server-card")) {
+    const active = card.dataset.host === $("#host").value;
+    card.classList.toggle("selected", active);
+    $(".host-filter",card).setAttribute("aria-pressed",String(active));
+  }
+}
 function drawServers() {
   const container = $("#server-cards");
+  const opened = openDetails(container,".gpu-processes");
   container.replaceChildren();
-  let gpuCount = 0, freeMiB = 0;
+  let gpuCount = 0, freeMiB = 0, idleCount = 0, usableCount = 0;
   const percent = value => Number.isFinite(value) ? value.toFixed(1) + "%" : "—";
   const gib = value => Number.isFinite(value) ? (value / 1073741824).toFixed(1) : "—";
   function meter(parent, label, value, text) {
@@ -127,19 +155,45 @@ function drawServers() {
   }
   for (const source of [...report.sources].sort((a,b) => Number(a.host)-Number(b.host))) {
     const r = source.resources, card = node("article", "server-card");
-    const age = r ? (Date.now()-Date.parse(r.observed_at))/1000 : Infinity;
-    const fresh = Number.isFinite(age) && age < 180 && source.freshness === "live";
+    const fresh = resourceFresh(source, report.generated_at);
     const head = node("div", "server-head");
-    head.append(node("h3", "", "服务器 " + source.host),node("span", fresh ? "resource-live" : "resource-stale",fresh ? "实时" : "暂无新数据"));
+    const heading = node("h3");
+    function toggleHost() {
+      const select = $("#host");
+      select.value = select.value === source.host ? "" : source.host;
+      applyFilter();
+    }
+    const hostButton = button("服务器 " + source.host, toggleHost, "host-filter");
+    hostButton.title = "筛选这台机器的批次";
+    heading.append(hostButton);
+    head.append(heading,node("span",fresh ? "resource-live" : "resource-stale",fresh ? "实时" : "暂无新数据"));
+    card.dataset.host = source.host;
+    card.addEventListener("click", event => {
+      if (!event.target.closest("button,details,a") && !window.getSelection()?.toString()) toggleHost();
+    });
     card.append(head);
     if (!r) { card.append(node("p","","等待首次资源采集")); container.append(card); continue; }
+    const warnings = [];
+    const gpus = Array.isArray(r.gpus) ? r.gpus.filter(gpu => gpu && typeof gpu === "object") : null;
+    if (gpus?.some(gpu => gpu.temperature >= 80)) warnings.push("高温 GPU");
+    if (r.memory?.percent >= 90) warnings.push("高内存");
+    if (r.cpu?.cores > 0 && r.cpu.load?.[0] > r.cpu.cores) warnings.push("高 CPU 负载");
+    if (warnings.length) {
+      const group = node("p","resource-warnings");
+      group.append(...warnings.map(label => node("span","warning-pill",label)));
+      card.append(group);
+    }
     meter(card,"CPU · " + (r.cpu?.cores ?? "—") + " 核",r.cpu?.percent,percent(r.cpu?.percent));
     meter(card,"内存",r.memory?.percent,gib(r.memory?.used_bytes) + " / " + gib(r.memory?.total_bytes) + " GiB");
-    if (r.cpu?.load) card.append(node("p","resource-muted","负载 1 / 5 / 15 分钟：" + r.cpu.load.map(v=>v.toFixed(1)).join(" / ")));
-    if (Array.isArray(r.gpus)) {
-      if (!r.gpus.length) card.append(node("p","resource-muted","未检测到 GPU"));
-      for (const gpu of r.gpus) {
-        if (fresh) { gpuCount++; if (Number.isFinite(gpu.total_mib) && Number.isFinite(gpu.used_mib)) freeMiB += Math.max(0,gpu.total_mib-gpu.used_mib); }
+    if (Array.isArray(r.cpu?.load) && r.cpu.load.every(Number.isFinite)) card.append(node("p","resource-muted","负载 1 / 5 / 15 分钟：" + r.cpu.load.map(v=>v.toFixed(1)).join(" / ")));
+    if (gpus) {
+      if (!gpus.length) card.append(node("p","resource-muted","未检测到 GPU"));
+      let idle = 0, usable = 0;
+      for (const gpu of gpus) {
+        const capacity = gpuCapacity(gpu);
+        idle += Number(capacity.idle);
+        usable += Number(capacity.usable);
+        if (fresh) freeMiB += capacity.free;
         const block = node("div","gpu-resource");
         block.append(node("h4","","GPU " + gpu.index + " · " + gpu.name));
         const used = Number.isFinite(gpu.used_mib) ? (gpu.used_mib/1024).toFixed(1) : "—";
@@ -152,6 +206,8 @@ function drawServers() {
             const owners = [...new Set(gpu.processes.map(p=>p.user || "归属未知"))];
             block.append(node("p","gpu-owners",owners.join("、") + " · " + gpu.processes.length + " 个计算进程"));
             const details = node("details","gpu-processes");
+            details.dataset.key = source.host + ":" + gpu.index;
+            details.open = opened.has(details.dataset.key);
             const summary = node("summary","","查看占用进程");
             details.append(summary);
             for (const process of gpu.processes) {
@@ -167,16 +223,28 @@ function drawServers() {
         } else block.append(node("p","resource-stale","计算进程明细暂不可用"));
         card.append(block);
       }
+      if (fresh) {
+        gpuCount += gpus.length;
+        idleCount += idle;
+        usableCount += usable;
+      }
+      if (gpus.length) {
+        const capacity = node("p","gpu-capacity",(fresh ? "" : "上次采样 · ") + capacityLabel(idle,gpus.length,usable));
+        capacity.title = "空闲表示无计算进程且利用率低于 5%。可用张数按剩余显存计。";
+        head.after(capacity);
+      }
     } else card.append(node("p","resource-stale","GPU 数据暂不可用"));
-    if (r.errors?.length) card.append(node("p","resource-stale",r.errors.join(" · ")));
+    if (Array.isArray(r.errors) && r.errors.length) card.append(node("p","resource-stale",r.errors.join(" · ")));
     card.append(node("p","resource-time",(fresh ? "采样 " : "最后采样 ")+date(r.observed_at)));
     container.append(card);
   }
-  $("#resource-summary").textContent = gpuCount + " 张 GPU · 可用显存 " + (freeMiB/1024).toFixed(1) + " GiB（实时合计）";
+  updateServerFilter();
+  $("#resource-summary").textContent = capacityLabel(idleCount,gpuCount,usableCount) + " · 剩余显存 " + (freeMiB/1024).toFixed(1) + " GiB（实时合计）";
 }
 
 function markupReport() {
   const counts = report.counts;
+  document.title = (counts.attention > 0 ? `(${counts.attention}) ` : "") + "实验台账";
   $("#scope-line").textContent = number.format(counts.root_count) + " 个研究批次 · " +
     number.format(new Set(report.batches.filter(b => !b.execution_of && b.disposition.visibility !== "trash")
       .map(b => b.project)).size) + " 个项目";
@@ -218,20 +286,22 @@ function shownByView(item, category) {
   return true;
 }
 function selectRows() {
-  const search = $("#search").value.toLocaleLowerCase().trim();
+  const search = appliedSearch.toLocaleLowerCase().trim();
   const project = $("#project").value;
   const host = $("#host").value;
   const category = $("#category").value;
   const selection = report.batches.filter(item => {
     if (!shownByView(item,category)) return false;
-    if ((project && item.project !== project) || (host && !item.hosts.includes(host))) return false;
+    if ((project && item.project !== project) || (host && !batchHosts(item).includes(host))) return false;
     if (category === "research" && item.execution_of) return false;
     if (category === "attempt" && !item.execution_of) return false;
     if (category === "archived" && item.disposition.visibility !== "archived") return false;
     if (Object.hasOwn(resolutionLabels,category) && item.disposition.resolution_type !== category) return false;
     if (finished.has(category) && item.summary.status !== category) return false;
+    if (!search) return true;
     return [item.title,item.project,item.id,item.research.question,item.research.progress,item.research.next,
-      item.disposition.reason,item.review.next_action,...item.hosts]
+      item.disposition.reason,item.review.next_action,item.review.note,...batchHosts(item),
+      ...item.parts.flatMap(part => [part.detail,...(part.signals || [])])]
       .join(" ").toLocaleLowerCase().includes(search);
   });
   const sort = $("#sort").value;
@@ -340,7 +410,7 @@ function drawRows() {
       }
       const host = row.insertCell();
       host.className = "host-col mono";
-      host.textContent = item.hosts.join(" / ");
+      host.textContent = batchHosts(item).join(" / ");
       const time = row.insertCell();
       time.className = "time-col mono";
       time.textContent = date(historical() ? item.history_time : item.last_change);
@@ -368,6 +438,7 @@ function drawRail() {
   if (!activity.children.length) activity.append(node("p","muted","过去 24 小时暂无变化。"));
   $("#source-caption").textContent = report.sources.length + " 台自动上报";
   const sources = $("#sources");
+  const opened = openDetails(sources,".source-problem");
   sources.replaceChildren();
   for (const source of report.sources) {
     const row = node("div","source-row");
@@ -376,6 +447,8 @@ function drawRail() {
                node("time","muted mono",source.freshness === "live" ? date(source.checked) : "上报异常"));
     if (source.error || source.freshness !== "live") {
       const problem = node("details","source-problem");
+      problem.dataset.key = source.host;
+      problem.open = opened.has(source.host);
       problem.append(node("summary","","查看原因"),node("p","muted",source.error || "最近收到数据 " + date(source.checked)));
       row.append(problem);
     }
@@ -388,6 +461,7 @@ function drawRail() {
   const discoveries = $("#discoveries");
   discoveries.replaceChildren();
   for (const source of report.sources) for (const job of source.discoveries.slice(0,12)) {
+    if (!job || typeof job.cwd !== "string" || typeof job.program !== "string") continue;
     const row = node("div","discovery");
     row.append(node("strong","",source.host + " · " + job.program),
       node("p","mono muted","PID " + job.pid + " · " + (job.processes || 1) + " 进程"),
@@ -396,20 +470,23 @@ function drawRail() {
   }
   if (!discoveries.children.length) discoveries.append(node("p","muted","扫描范围内暂无未登记作业。"));
 }
+async function readResponse(response, fallback) {
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(typeof data?.error === "string" ? data.error : fallback);
+  return data;
+}
 async function fetchReport(batch) {
   const result = await fetch("/api/report" + (batch ? "?batch=" + encodeURIComponent(batch) : ""));
-  const document = await result.json();
-  if (!result.ok) throw new Error(document.error || "无法读取台账");
-  return document;
+  return readResponse(result,"无法读取台账，请稍后重试。");
 }
 async function load() {
-  if (loading) return;
+  if (loading) { pendingReload = true; return; }
   loading = true;
   $("#refresh").disabled = true;
   try {
     report = await fetchReport();
     populateSelect("#project","所有项目",report.batches.map(item => item.project),initial.searchParams.get("project"));
-    populateSelect("#host","所有机器",report.batches.flatMap(item => item.hosts),initial.searchParams.get("host"));
+    populateSelect("#host","所有机器",[...report.sources.map(source => source.host), ...report.batches.flatMap(batchHosts)],initial.searchParams.get("host"));
     markupReport();
     notice("");
   } catch {
@@ -419,6 +496,7 @@ async function load() {
   } finally {
     loading = false;
     $("#refresh").disabled = false;
+    if (pendingReload) { pendingReload = false; load(); }
   }
 }
 function addResources(parent, values) {
@@ -430,6 +508,10 @@ function addResources(parent, values) {
     if (/^(https?:\/\/|codex:\/\/threads\/)/i.test(value)) {
       const link = node("a","","打开");
       link.href = value;
+      if (/^https?:/i.test(value)) {
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+      }
       li.append(link);
     } else {
       li.append(button("复制",() => copy(value,"已复制 " + label),"text-button"),node("span","mono path",value));
@@ -515,8 +597,8 @@ function reviewForm(item) {
       const result = await fetch("/api/review",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({id,revision:item.review.revision,pinned:pin.checked,next_action:next.value,
           note:note.value,ack:action,signature:item.attention.signature})});
-      const response = await result.json();
-      if (!result.ok) throw new Error(response.error || "无法保存");
+      await readResponse(result,"无法保存备注，请稍后重试。");
+      load();
       const updated = (await fetchReport(id)).batches[0];
       if (dialog.open && selectedId === id) {
         const focus = document.activeElement;
@@ -526,7 +608,6 @@ function reviewForm(item) {
         paintReasons(updated);
       }
       toast("已保存");
-      load();
     } catch (failure) {
       error.textContent = failure.message;
     } finally {
@@ -614,15 +695,17 @@ function dispositionControl(item, scope, record, label) {
         const response = await fetch("/api/disposition",{method:"POST",headers:{"Content-Type":"application/json"},
           body:JSON.stringify({id:item.id,scope,action,revision:record.revision,
                                reason:reason?.value || "",successor:successor?.value.trim() || "",resolution_type:resolution?.value})});
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || "保存失败");
+        await readResponse(response,"无法保存处置，请稍后重试。");
+        load();
         if (dialog.open && selectedId === item.id) {
           const position = dialog.scrollTop;
-          drawDetail((await fetchReport(item.id)).batches[0]);
-          dialog.scrollTop = position;
+          const updated = (await fetchReport(item.id)).batches[0];
+          if (dialog.open && selectedId === item.id) {
+            drawDetail(updated);
+            dialog.scrollTop = position;
+          }
         }
         toast("处置已保存");
-        load();
       } catch (failure) {
         error.textContent = failure.message;
       } finally {
@@ -741,7 +824,7 @@ function drawDetail(item) {
 async function openBatch(id, source, instant, write = true) {
   const request = ++serial;
   selectedId = id;
-  restoreTo = source;
+  if (!dialog.open) restoreTo = source;
   $("#detail-id").textContent = id;
   $("#detail-content").replaceChildren(node("p","empty","正在读取批次…"));
   dialog.removeAttribute("aria-labelledby");
@@ -749,7 +832,8 @@ async function openBatch(id, source, instant, write = true) {
   if (write) {
     const url = new URL(location.href);
     url.searchParams.set("batch",id);
-    history.pushState({ledgerDrawer:true},"",url);
+    if (dialog.open) history.replaceState(history.state,"",url);
+    else history.pushState({ledgerDrawer:true},"",url);
   }
   if (!dialog.open) dialog.showModal();
   try {
@@ -795,8 +879,21 @@ $("#actions-shortcut").addEventListener("click",() => {
 });
 $("#share").addEventListener("click",() => { if (selectedId) copy(batchLink(selectedId),"批次链接已复制"); });
 $("#refresh").addEventListener("click",load);
-const applyFilter = () => { drawRows(); urlFilters(); };
-$("#search").addEventListener("input",applyFilter);
+const applyFilter = () => { drawRows(); updateServerFilter(); urlFilters(); };
+const searchBox = $("#search");
+let appliedSearch = searchBox.value;
+let composing = false;
+let searchTimer;
+function queueSearch() {
+  clearTimeout(searchTimer);
+  if (!composing) searchTimer = setTimeout(() => {
+    appliedSearch = searchBox.value;
+    applyFilter();
+  },150);
+}
+searchBox.addEventListener("compositionstart",() => { composing = true; clearTimeout(searchTimer); });
+searchBox.addEventListener("compositionend",() => { composing = false; queueSearch(); });
+searchBox.addEventListener("input",queueSearch);
 for (const id of ["#project","#host","#sort","#category","#group"]) $(id).addEventListener("change",applyFilter);
 function switchView(view) {
   if (filter !== view) {

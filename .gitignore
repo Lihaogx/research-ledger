@@ -16,3 +16,5 @@ sender-key.pub
 known_hosts
 research_catalog.json
 last-publish.log
+.local-ledger/
+allowed_hosts.json

@@ -1,9 +1,11 @@
 # 实验台账
 
-统一分析入口是 209 的台账报告。总览用本技能的 command scripts/research_ledger.py report，指定批次在 report 后加 ID。UI 与命令读取同一份报告。浏览器访问前运行以下命令，在浏览器打开 http://127.0.0.1:18429/ 。
+总览运行 `python3 client.py report`，单批次在 `report` 后加 ID。下文命令从仓库根目录运行。安装为 autoresearch-execution 技能后，将 `client.py` 替换为该技能的 `scripts/research_ledger.py`。UI 与 CLI 均读取 209 的统一报告。
+
+Mac 双击 `打开实验台账.command` 可打开页面，常驻转发使用 `scripts/install-mac-tunnel.sh`。浏览器地址为 `http://127.0.0.1:18429/`。手动转发命令如下。
 
 ~~~sh
-ssh -NT -L 127.0.0.1:18429:/home/lh/research-ledger/ledger.sock 209
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18429:/home/lh/research-ledger/ledger.sock 209
 ~~~
 
 ## 启动与补登记
@@ -26,12 +28,12 @@ ssh -NT -L 127.0.0.1:18429:/home/lh/research-ledger/ledger.sock 209
 }
 ~~~
 
-用本技能目录下的 CLI 调用 launch，先收到 209 回执，再在执行主机启动。后台或队列提交选择 submit。会等待完成的命令选择 foreground。命令参数在分隔符之后逐项传递，现有流水线可以用明确的 sh -c 命令。对同一批次的每台机器分别调用。相同机器上的启动重试先核对已有回执，用明确的新 attempt ID。已启动作业用 register 补登记，无需重新启动。
+用 CLI 调用 launch，先收到 209 回执，再在执行主机启动。后台或队列提交选择 submit。会等待完成的命令选择 foreground。命令参数在分隔符之后逐项传递，现有流水线可以用明确的 sh -c 命令。对同一批次的每台机器分别调用。相同机器上的启动重试先核对已有回执，用明确的新 attempt ID。已启动作业用 register 补登记，无需重新启动。
 
 ~~~sh
-python3 scripts/research_ledger.py launch batch.json --host 59 --cwd /home/lh/project --mode submit -- ./submit.sh
-python3 scripts/research_ledger.py register batch.json
-python3 scripts/research_ledger.py report project-batch-date
+python3 client.py launch batch.json --host 59 --cwd /home/lh/project --mode submit -- ./submit.sh
+python3 client.py register batch.json
+python3 client.py report project-batch-date
 ~~~
 
 日常分析先从报告定位阶段、未完成项、各机器的采集时间和最近变化，再按清单核对产物。Git 版本、种子、检查点和科学结论仍以项目的权威证据为准。
@@ -43,7 +45,7 @@ python3 scripts/research_ledger.py report project-batch-date
 更新证据或补登阶段可手工提交 JSON。未配置上报的主机由此提供进展，直到接通自动上报。
 
 ~~~sh
-python3 scripts/research_ledger.py observe project-batch-date 59 snapshot.json
+python3 client.py observe project-batch-date 59 snapshot.json
 ~~~
 
 使用 report 核对完成状态。测试解锁、结果核验和交付分别按项目规定取证。

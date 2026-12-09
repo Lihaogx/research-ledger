@@ -38,13 +38,16 @@ receipt = receipts / (attempt + ".json")
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
-def write(path, contents):
+def atomic_write_json(path, contents):
     f = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".ledger-", delete=False)
-    with f:
-        json.dump(contents, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
+    try:
+        with f:
+            json.dump(contents, f, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 def sample(state, stage, detail):
     return {"status": state, "stage": stage, "detail": detail, "observed_at": now(),
@@ -61,10 +64,10 @@ except BlockingIOError:
     sys.exit("an attempt for this batch is being launched on this host")
 if receipt.exists():
     sys.exit("this attempt already started; inspect its receipt before selecting a new attempt")
-write(receipt, {"id": batch, "attempt": attempt, "started_at": now(), "argv": args["argv"],
+atomic_write_json(receipt, {"id": batch, "attempt": attempt, "started_at": now(), "argv": args["argv"],
                 "cwd": str(cwd), "mode": args["mode"]})
 initial = sample("running", "启动命令", "启动包装器已在执行机器上写入回执。")
-write(path, initial)
+atomic_write_json(path, initial)
 env = os.environ.copy()
 env.update(RESEARCH_LEDGER_BATCH=batch, RESEARCH_LEDGER_ATTEMPT=attempt, RESEARCH_LEDGER_REPORT=str(path))
 
@@ -85,16 +88,16 @@ except OSError as error:
     code = 126
     final = sample("failed", "启动失败", str(error))
 record = json.loads(receipt.read_text())
-write(receipt, dict(record, ended_at=now(), exit_code=code))
+atomic_write_json(receipt, dict(record, ended_at=now(), exit_code=code))
 if args["mode"] == "submit" and code == 0:
     try:
         current = json.loads(path.read_text())
     except (OSError, ValueError):
         current = initial
     if current == initial:
-        write(path, final)
+        atomic_write_json(path, final)
 else:
-    write(path, final)
+    atomic_write_json(path, final)
 sys.exit(code if code >= 0 else 128 - code)
 '''
 

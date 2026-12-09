@@ -6,8 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
+
+import inventory_probe as inventory
 
 HOME = Path.home()
 PH = HOME / "autoresearch/ph-pace-20261128/tmlr-full-20261129"
@@ -114,6 +117,32 @@ def kg():
                                       "输出目录":str(KG)})
 
 
+def jepa_failures(folder, failures):
+    counts = Counter()
+    examples = []
+    for task_id in sorted(failures):
+        try:
+            record = read(folder / (task_id + ".json"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        reason = str(record.get("reason") or record.get("error") or record.get("status") or "")
+        message = reason.lower().replace("_", " ").replace("-", " ")
+        if "前置任务失败" in reason or ("fail" in message and any(k in message for k in ("depend", "prereq", "upstream"))):
+            category = "前置任务失败"
+        elif "前置产物缺失" in reason or ("missing" in message and any(k in message for k in
+                ("artifact", "depend", "prereq", "input", "require", "checkpoint", "product", "upstream"))):
+            category = "前置产物缺失"
+        else:
+            category = "直接失败"
+            if len(examples) < 5:
+                examples.append(task_id + (" · " + reason[:160] if reason else ""))
+        counts[category] += 1
+    breakdown = " · ".join(f"{key} {counts[key]}" for key in ("前置任务失败", "前置产物缺失", "直接失败"))
+    return breakdown, examples
+
+
 def jepa(host):
     base = JEPA / "c011-20261130"
     state_dir = base / f"queue-state-{host}"
@@ -139,11 +168,28 @@ def jepa(host):
     state = ("failed" if failed else "computed" if sample["done"] == sample["total"]
              else "unknown" if time.time() - sample["time"] > 420 else "running" if live else "waiting")
     reasons = " · ".join(f"{name} {number}" for name, number in sorted(sample.get("waiting", {}).items()))
+    progress = f"已完成 {sample['done']}/{sample['total']} · 失败 {failed}"
+    signals = [f"{live} 个运行中 · {sample['pending']} 个待调度"]
+    if reasons:
+        signals.append(reasons)
+    if failed:
+        active_failures = (ids["failed"] & set(tasks)) - ids["done"]
+        breakdown, examples = jepa_failures(state_dir / "failed", active_failures)
+        progress += " · " + breakdown
+        signals.extend([breakdown, *examples])
     return dict(status=state, stage="队列执行", done=sample["done"], total=sample["total"], running=live,
                 failed=failed, waiting=sample["pending"], observed_at=iso(sample["time"]),
                 detail=f"队列快照作为数量依据。当前清单含 {len(tasks)} 个唯一任务。",
-                signals=[f"{live} 个运行中 · {sample['pending']} 个待调度", reasons] if reasons else [],
+                progress_summary=progress, signals=signals,
                 tasks=list(tasks.values()), resources={"实际队列":str(queue),"运行状态":str(state_dir)})
+
+
+def process_program(args):
+    if args and re.fullmatch(r"python(?:[0-9.]+)?", Path(args[0]).name) and "-m" in args:
+        module = args.index("-m") + 1
+        if module < len(args):
+            return args[module]
+    return next((Path(arg).name for arg in args[1:] if arg.endswith((".py", ".sh", ".R", ".jl"))), "")
 
 
 def discover(roots, known):
@@ -175,7 +221,7 @@ def discover(roots, known):
             environment = (item / "environ").read_bytes().split(b"\0")
             if any(entry.startswith(b"RESEARCH_LEDGER_BATCH=") for entry in environment):
                 continue
-            program = next((Path(arg).name for arg in args[1:5] if arg.endswith((".py",".sh",".R",".jl"))), "")
+            program = process_program(args)
             if not program or program in {"probe.py", "runner.py", "resource_scheduler.py", "return-completed.py"}:
                 continue
             proc = (item / "stat").read_text().rsplit(")", 1)[1].split()
@@ -184,7 +230,7 @@ def discover(roots, known):
             if cwd == str(HOME / "congress-cognition-118"):
                 if program == "launch_post_bridge.sh":
                     continue
-                if program == "__main__.py":
+                if program == "__main__.py" or "-m" in args:
                     parent = Path("/proc") / proc[1]
                     training = False
                     for _ in range(5):
@@ -201,42 +247,51 @@ def discover(roots, known):
             found.setdefault((location, program), dict(pid=int(item.name), cwd=location, program=program,
                                                    started_at=iso(boot + int(proc[19]) / ticks), processes=0))
             found[(location, program)]["processes"] += 1
-        except OSError:
+        except (OSError, ValueError, IndexError):
             continue
     return list(found.values())[:100]
 
 
+# Each binding is evaluated on its assigned host. The same registry excludes
+# these experiment-specific sources from the generic reports directory.
+CANDIDATES = {
+    "ph-tmlr-20261129": ({"59"}, lambda host: ph()),
+    "kg-tri-regime-20261126": ({"60"}, lambda host: kg()),
+    "graph-jepa-c011": ({"247", "248"}, lambda host: jepa(host)),
+    "congress-lora1-v22-20261129": ({"209"}, lambda host: inventory.congress()),
+    "topograph-fleet-return-20261110": ({"247"}, lambda host: inventory.topograph_return()),
+    "he-xuefeng-p3p5-spatial-20261130": ({"59"}, lambda host: inventory.spatial_acquisition()),
+}
+predefined_batch_ids = set(CANDIDATES) | {"graph-jepa-c010"}
+
+
 def main(host):
     observations, errors = {}, {}
-    predefined = {"59": ("ph-tmlr-20261129", ph), "60": ("kg-tri-regime-20261126", kg),
-                  "247": ("graph-jepa-c011", lambda: jepa("247")),
-                  "248": ("graph-jepa-c011", lambda: jepa("248"))}
-    from inventory_probe import CONGRESS, RETURN, congress, topograph_return
-    candidates = [predefined[host]] if host in predefined else []
-    if host == "209":
-        candidates.append(("congress-lora1-v22-20261129", congress))
-    if host == "247":
-        candidates.append(("topograph-fleet-return-20261110", topograph_return))
-    for batch, probe in candidates:
-        try:
-            observations[batch] = probe()
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            errors[batch] = str(error)
-    for file in REPORTS.glob("*.json"):
-        if not ID.fullmatch(file.stem) or file.stem in predefined_batch_ids or file.stat().st_size > 2_000_000:
+    for batch, (hosts, collect) in CANDIDATES.items():
+        if host not in hosts:
             continue
         try:
+            observations[batch] = collect(host)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError) as error:
+            errors[batch] = str(error)
+    for file in REPORTS.glob("*.json"):
+        if not ID.fullmatch(file.stem) or file.stem in predefined_batch_ids:
+            continue
+        try:
+            info = file.stat()
+            if info.st_size > 2_000_000:
+                continue
             status = read(file)
             if not isinstance(status, dict):
                 raise ValueError("report must be an object")
-            status.setdefault("observed_at", iso(file.stat().st_mtime))
+            status.setdefault("observed_at", iso(info.st_mtime))
             if status.get("status") == "running" and status.get("runner_pid") and not alive(status["runner_pid"]):
                 status.update(status="unknown", detail="前台包装进程已退出，未记录完成。")
             observations[file.stem] = status
         except (OSError, ValueError, TypeError) as error:
             errors[file.stem] = str(error)
     discovery_paths = {
-        "59": ([HOME / "autoresearch"], [PH, HOME / "autoresearch/ph-pace-20261128/tmlr/experiments/ph_pace"]),
+        "59": ([HOME / "autoresearch"], [PH, inventory.SPATIAL, HOME / "autoresearch/ph-pace-20261128/tmlr/experiments/ph_pace"]),
         "60": ([HOME / "Jianlin-Knowledge-Graph"], [KG, HOME / "Jianlin-Knowledge-Graph-io-release-20261128/tools/tri_regime",
                                                    HOME / "Jianlin-Knowledge-Graph/tools/tri_regime"]),
         "247": ([JEPA], [JEPA / "c010-20261129", JEPA / "c011-20261130"]),
@@ -246,17 +301,21 @@ def main(host):
     }
     roots, known = discovery_paths.get(host, ([], []))
     if host == "209":
-        known = [*known, CONGRESS.parent]
+        known = [*known, inventory.CONGRESS.parent]
         roots = [*roots, HOME / "congress-cognition-118"]
     if host == "247":
-        known = [*known, RETURN]
+        known = [*known, inventory.RETURN]
     from host_resources import sample
-    result = {"resources":sample(),"observations":observations,"errors":errors,
-              "discoveries":discover(list(map(str, roots)), list(map(str, known)))}
+    try:
+        discoveries = discover(list(map(str, roots)), list(map(str, known)))
+    except (OSError, ValueError, StopIteration) as error:
+        discoveries = []
+        errors["discovery"] = str(error) or "process inventory unavailable"
+    result = {"resources": sample(), "observations": observations, "errors": errors,
+              "discoveries": discoveries}
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
 
 
-predefined_batch_ids = {"ph-tmlr-20261129", "kg-tri-regime-20261126", "graph-jepa-c011", "graph-jepa-c010"}
 
 if __name__ == "__main__":
     main(sys.argv[1])

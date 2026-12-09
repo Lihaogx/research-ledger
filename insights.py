@@ -21,7 +21,7 @@ def initialize(conn):
 
 
 def instant(value):
-    if not isinstance(value, str) or len(value) < 15:
+    if not isinstance(value, str):
         return None
     try:
         stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -80,18 +80,15 @@ def assess(item, sources, now):
     return reasons
 
 
-def progress_change(conn, item, cutoff):
+def progress_change(baselines, item):
     summary = item["summary"]
     if item.get("archived") or any(type(summary.get(k)) is not int for k in ("done", "total")):
         return {"kind": "unavailable"}
     total_delta = 0
     for part in item["parts"]:
-        event = conn.execute("select summary from history where batch=? and source=? and at<=? "
-                             "order by at desc,seq desc limit 1",
-                             (item["id"], part["host"], cutoff)).fetchone()
-        if not event:
+        before = baselines.get((item["id"], part["host"]))
+        if before is None:
             return {"kind": "unavailable"}
-        before = json.loads(event["summary"])
         if before.get("stage") != part.get("stage") or before.get("total") != part.get("total"):
             return {"kind": "scope"}
         if type(before.get("done")) is not int or type(part.get("done")) is not int:
@@ -105,6 +102,14 @@ def progress_change(conn, item, cutoff):
 def enrich(conn, batches, sources, now):
     limits = {name:(now - timedelta(hours=hours)).isoformat(timespec="seconds")
               for name, hours in (("hour", 1), ("day", 24))}
+    baselines = {}
+    for name, cutoff in limits.items():
+        rows = conn.execute("""
+            select o.batch, o.source, h.summary from observations o join history h
+            on h.seq = (select seq from history where batch=o.batch and source=o.source and at<=?
+                        order by at desc,seq desc limit 1)
+        """, (cutoff,))
+        baselines[name] = {(row["batch"], row["source"]): json.loads(row["summary"]) for row in rows}
     annotations = {row["batch"]:review_document(row) for row in conn.execute("select * from batch_reviews")}
     for source in sources.values():
         minutes = age(now, source["checked"])
@@ -117,7 +122,7 @@ def enrich(conn, batches, sources, now):
         acknowledged = bool(signature and signature == item["review"]["acknowledged"])
         item["attention"] = {"reasons": reasons, "signature": signature, "acknowledged": acknowledged,
                              "open": bool(reasons) and not acknowledged}
-        item["velocity"] = {name:progress_change(conn, item, cutoff) for name, cutoff in limits.items()}
+        item["velocity"] = {name:progress_change(values, item) for name, values in baselines.items()}
 
     unhealthy = sum(source["freshness"] != "live" for source in sources.values())
     order = {"failed":0, "blocked":1, "unknown":2, "running":3, "submitted":4,
@@ -132,15 +137,13 @@ def enrich(conn, batches, sources, now):
     for event in conn.execute(
         "select batch,source,at,summary from history "
         "where seq in (select max(seq) from history where at>=? group by batch) "
-        "order by at desc,seq desc limit 50", (limits["day"],)
+        "order by at desc,seq desc", (limits["day"],)
     ):
         if event["batch"] in names:
             value = json.loads(event["summary"])
             events.append(dict(id=event["batch"], title=names[event["batch"]], at=event["at"], host=event["source"],
                                state=value.get("status"), stage=value.get("stage"), done=value.get("done"),
                                total=value.get("total")))
-            if len(events) == 12:
-                break
     return events, unhealthy
 
 

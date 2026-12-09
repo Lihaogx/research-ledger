@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 import argparse
+from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingUnixStreamServer
@@ -36,9 +41,40 @@ def require_id(value):
     return value
 
 
-def database():
-    conn = sqlite3.connect(DB, timeout=15)
-    conn.row_factory = sqlite3.Row
+# File creation permissions are process-wide. Set them before starting any threads.
+os.umask(0o077)
+_schema_lock = threading.Lock()
+_initialized = set()
+
+
+def database(*, shared=False):
+    path = DB.resolve()
+    with _schema_lock:
+        first = path not in _initialized
+        if first:
+            # SQLite can copy the main file's mode to a new WAL. Also protect
+            # sidecars left behind by an older service before opening the DB.
+            for filename in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+                try:
+                    if filename.stat().st_mode & 0o077:
+                        filename.chmod(0o600)
+                except FileNotFoundError:
+                    pass
+        conn = sqlite3.connect(path, timeout=15, check_same_thread=not shared)
+        try:
+            conn.row_factory = sqlite3.Row
+            # synchronous is connection-local, unlike journal_mode.
+            conn.execute("pragma synchronous = normal")
+            if first:
+                initialize(conn)
+                _initialized.add(path)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+
+def initialize(conn):
     conn.execute("pragma journal_mode = wal")
     conn.executescript("""
         create table if not exists batches (
@@ -60,16 +96,17 @@ def database():
     """)
     insights.initialize(conn)
     portfolio.initialize(conn)
-    return conn
 
 
 def register(conn, manifest):
-    batch = require_id(manifest["id"])
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be an object")
+    batch = require_id(manifest.get("id"))
     for key in ("project", "title", "purpose"):
         if not isinstance(manifest.get(key), str) or not manifest[key].strip():
             raise ValueError("missing or invalid " + key)
     hosts = manifest.get("hosts")
-    if not isinstance(hosts, list) or not hosts or len(hosts) != len(set(hosts)):
+    if not isinstance(hosts, list) or not hosts or not all(isinstance(h, str) for h in hosts) or len(hosts) != len(set(hosts)):
         raise ValueError("hosts must be a non-empty list of unique SSH aliases")
     for host in hosts:
         require_id(host)
@@ -88,11 +125,51 @@ def register(conn, manifest):
     return {"id": batch, "registered_at": now_at}
 
 
-def summarize(value):
-    return {key: value[key] for key in
-            ("status", "stage", "done", "total", "failed", "running", "waiting", "detail", "signals",
-             "progress_summary", "next_step")
-            if key in value}
+STRUCTURAL = ("status", "stage", "done", "total", "failed", "running", "waiting",
+              "progress_summary", "next_step")
+
+
+def summarize(value, fields=STRUCTURAL + ("detail", "signals", "summary")):
+    return {key: value[key] for key in fields if key in value}
+
+
+def validate_sample(value):
+    if not isinstance(value, dict):
+        raise ValueError("sample must be an object")
+    if not isinstance(value.get("observed_at"), str) or not value["observed_at"].strip():
+        raise ValueError("observed_at must be a non-empty string")
+    if not isinstance(value.get("status"), str) or value["status"] not in STATES:
+        raise ValueError("invalid execution state")
+    for field in ("stage", "detail", "summary", "progress_summary", "next_step"):
+        if field in value and not isinstance(value[field], str):
+            raise ValueError("invalid " + field)
+    signals = value.get("signals", [])
+    if not isinstance(signals, list) or not all(isinstance(s, str) for s in signals):
+        raise ValueError("invalid signals")
+    tasks = value.get("tasks", [])
+    if not isinstance(tasks, list) or not all(isinstance(t, dict) and
+            all(isinstance(t[k], str) for k in ("id", "label", "status") if k in t) for t in tasks):
+        raise ValueError("invalid tasks")
+    resources = value.get("resources", {})
+    if not isinstance(resources, dict) or not all(isinstance(v, str) for v in resources.values()):
+        raise ValueError("invalid resources")
+    for key in ("done", "total", "failed", "running", "waiting"):
+        number = value.get(key)
+        if number is not None and (type(number) is not int or number < 0):
+            raise ValueError("invalid count " + key)
+    if value.get("done") is not None and value.get("total") is not None and value["done"] > value["total"]:
+        raise ValueError("done exceeds total")
+    serialized = encode(value)
+    if len(serialized.encode()) > 2_000_000:
+        raise ValueError("sample exceeds size limit")
+    return serialized
+
+
+def older(left, right):
+    first, second = insights.instant(left), insights.instant(right)
+    if first is not None and second is not None:
+        return first < second
+    return isinstance(right, str) and left < right
 
 
 def observe(conn, batch, source, value):
@@ -103,28 +180,59 @@ def observe(conn, batch, source, value):
         raise ValueError(f"unregistered batch {batch}")
     if source not in json.loads(record["manifest"])["hosts"]:
         raise ValueError(f"{source} is not registered for {batch}")
-    if value.get("status") not in STATES:
-        raise ValueError("invalid execution state")
-    for key in ("done", "total", "failed", "running", "waiting"):
-        number = value.get(key)
-        if number is not None and (type(number) is not int or number < 0):
-            raise ValueError(f"invalid count {key}")
-    if value.get("total") is not None and value.get("done", 0) is not None and value.get("done", 0) > value["total"]:
-        raise ValueError("done exceeds total")
-    old = conn.execute("select * from observations where batch=? and source=?", (batch, source)).fetchone()
+    serialized = validate_sample(value)
+    old = conn.execute("select sample, change_at from observations where batch=? and source=?",
+                       (batch, source)).fetchone()
     timestamp = now()
-    if old:
-        previous = json.loads(old["sample"])
-        if value.get("observed_at", "") < previous.get("observed_at", ""):
-            return
-    changed = not old or summarize(json.loads(old["sample"])) != summarize(value)
+    previous = json.loads(old["sample"]) if old else {}
+    if old and older(value["observed_at"], previous.get("observed_at")):
+        return
+    structural = not old or summarize(previous, STRUCTURAL) != summarize(value, STRUCTURAL)
+    summary = summarize(value)
+    changed = structural or summary != summarize(previous)
     change_at = timestamp if changed else old["change_at"]
     conn.execute("insert into observations values (?,?,?,?,?) on conflict(batch,source) do update "
                  "set sample=excluded.sample, seen=excluded.seen, change_at=excluded.change_at",
-                 (batch, source, encode(value), timestamp, change_at))
-    if changed:
+                 (batch, source, serialized, timestamp, change_at))
+    record_change = structural
+    if not structural:
+        last = conn.execute("select at,summary from history where batch=? and source=? "
+                            "order by at desc,seq desc limit 1", (batch, source)).fetchone()
+        record_change = (not last or (summary != json.loads(last["summary"]) and
+                         datetime.fromisoformat(timestamp) - datetime.fromisoformat(last["at"]) >= timedelta(minutes=5)))
+    if record_change:
         conn.execute("insert into history(batch,source,at,summary) values (?,?,?,?)",
-                     (batch, source, timestamp, encode(summarize(value))))
+                     (batch, source, timestamp, encode(summary)))
+
+
+def prune_history(conn, keep_days, keep_per_batch):
+    if keep_days < 1 or keep_per_batch < 1:
+        raise ValueError("retention limits must be positive")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat(timespec="seconds")
+    conn.execute("begin immediate")
+    # Keep each source's first/last record and both sides of stage, status,
+    # scope and failure transitions. Recent records are protected independently.
+    previous = {}
+    milestones = set()
+    for event in conn.execute("select seq,batch,source,summary from history order by seq"):
+        key = event["batch"], event["source"]
+        value = json.loads(event["summary"])
+        state = tuple(value.get(k) for k in ("stage", "status", "total", "failed"))
+        prior = previous.get(key)
+        if not prior or state != prior[0]:
+            milestones.add(event["seq"])
+            if prior:
+                milestones.add(prior[1])
+        previous[key] = state, event["seq"]
+    milestones.update(seq for _, seq in previous.values())
+    counts = defaultdict(int)
+    remove = []
+    for row in conn.execute("select seq,batch,at from history order by seq desc"):
+        counts[row["batch"]] += 1
+        if counts[row["batch"]] > keep_per_batch and row["at"] < cutoff and row["seq"] not in milestones:
+            remove.append((row["seq"],))
+    conn.executemany("delete from history where seq=?", remove)
+    return len(remove)
 
 
 def aggregate(parts, manifest):
@@ -160,11 +268,14 @@ def report(conn, batch_id=None):
     for resource in conn.execute("select host,snapshot from host_resources"):
         if resource["host"] in sources:
             sources[resource["host"]]["resources"] = json.loads(resource["snapshot"])
+    observations = defaultdict(list)
+    for obs in conn.execute("select batch,source,sample,seen,change_at from observations order by batch,source"):
+        observations[obs["batch"]].append(obs)
     batches = []
     for row in conn.execute("select * from batches order by created desc, id"):
         manifest = json.loads(row["manifest"])
         parts = []
-        for obs in conn.execute("select * from observations where batch=? order by source", (row["id"],)):
+        for obs in observations[row["id"]]:
             sample = json.loads(obs["sample"])
             if row["id"] not in detailed:
                 sample.pop("tasks", None)
@@ -173,7 +284,7 @@ def report(conn, batch_id=None):
             terminal = sample.get("status") in {"computed", "verified", "delivered"}
             historic = manifest.get("archived", False)
             parts.append(dict(sample, host=obs["source"], collected_at=obs["seen"], change_at=obs["change_at"],
-                              collection_issue=(bool(source_status.get("error")) or seconds > 300)
+                              collection_issue=(bool(source_status.get("error")) or seconds >= 300)
                               if not terminal and not historic else False))
         item = dict(manifest, created=row["created"], parts=parts, summary=aggregate(parts, manifest),
                     last_change=manifest.get("completed_on") or (
@@ -186,21 +297,29 @@ def report(conn, batch_id=None):
                 for event in conn.execute("select * from history where batch=? order by seq desc limit 80", (row["id"],))
             ]
         batches.append(item)
-    portfolio.prepare(conn, batches, catalog)
+    dispositions = portfolio.prepare(conn, batches, catalog)
     activity, unhealthy = insights.enrich(conn, batches, sources, checked_at)
-    by_id = portfolio.enrich(conn, batches, catalog)
+    by_id = portfolio.enrich(batches, dispositions)
     recent = {}
     for event in activity:
         item = by_id[event["id"]]
         owner = item.get("execution_of", {}).get("campaign")
+        event_key = item["id"]
+        label = item["title"]
         if owner:
             parent = by_id[owner]
-            if parent.get("primary_attempt") != item["id"]:
-                continue
+            label = parent["title"]
+            if parent.get("primary_attempt") == item["id"]:
+                event_key = owner
+            else:
+                label += " · " + (item.get("task_title") or item["execution_of"].get("title") or item["id"])
             item = parent
         if item["disposition"]["visibility"] == "visible":
-            recent.setdefault(item["id"],dict(event,id=item["id"],title=item["title"]))
+            recent.setdefault(event_key, dict(event, id=item["id"], title=label))
+            if len(recent) == 12:
+                break
     activity = list(recent.values())
+    counts = portfolio.counts(batches)
     if batch_id is not None:
         if batch_id not in by_id:
             raise LookupError("batch not found")
@@ -213,7 +332,6 @@ def report(conn, batch_id=None):
             (batch_id,))]
         batches = [item]
     coverage = ROOT / "coverage.json"
-    counts = portfolio.counts(batches)
     counts.update(unhealthy_sources=unhealthy,
                   discovered=sum(len(s["discoveries"]) for s in sources.values()))
     return {"generated_at": now(), "batches": batches, "sources": list(sources.values()),
@@ -221,83 +339,208 @@ def report(conn, batch_id=None):
             "activity": activity, "counts": counts}
 
 
+def config_stamp(name):
+    try:
+        info = (ROOT / name).stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
+class ReportCache:
+    """One reader per serving process. data_version is relative to that connection."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn = None
+        self.path = self.key = self.response = None
+        self.expires = 0
+
+    def get(self):
+        with self.lock:
+            path = DB.resolve()
+            if path != self.path:
+                if self.conn:
+                    self.conn.close()
+                self.conn = database(shared=True)
+                self.path, self.key = path, None
+            version = self.conn.execute("pragma data_version").fetchone()[0]
+            key = path, version, config_stamp("research_catalog.json"), config_stamp("coverage.json")
+            moment = time.monotonic()
+            if self.key != key or moment >= self.expires:
+                with self.conn:
+                    self.conn.execute("begin")
+                    data = report(self.conn)
+                raw = encode(data).encode()
+                # The weak validator covers both content encodings.
+                etag = 'W/"' + hashlib.sha256(raw).hexdigest() + '"'
+                self.response = raw, gzip.compress(raw, compresslevel=4, mtime=0), etag
+                # Time-based alerts and the activity window also age without writes.
+                self.key, self.expires = key, moment + 60
+            return self.response
+
+
+def accepts_gzip(header):
+    qualities = {}
+    for token in header.lower().split(","):
+        encoding, _, params = token.strip().partition(";")
+        try:
+            qualities[encoding.strip()] = float(params.strip()[2:]) if params else 1
+        except ValueError:
+            continue
+    return qualities.get("gzip", qualities.get("*", 0)) > 0
+
+
+CACHE = ReportCache()
+JSON_TYPE = "application/json; charset=utf-8"
+
+
+class InvalidRequest(ValueError):
+    pass
+
+
 class Web(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as error:
+            self.close_connection = True
+            self.log_error("request failed (%s)", type(error).__name__)
+            self.send_error(500, "台账数据暂不可用。")
+
     def address_string(self):
         return "local"
 
-    def send_body(self, status, body, content_type):
+    def send_body(self, status, body, content_type, headers=None):
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if status not in (204, 304):
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-cache" if headers else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                         "base-uri 'none'; frame-ancestors 'none'; object-src 'none'")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        if code == 501:
+            code, message = 405, "请求方法不受支持。"
+        message = message or self.responses.get(code, ("请求失败。",))[0]
+        self.send_body(code, encode({"error": message}).encode(), JSON_TYPE)
+
+    def local_host(self):
+        return re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1)(?::[0-9]{1,5})?", self.headers.get("Host", ""))
 
     def do_POST(self):
-        host = self.headers.get("Host", "")
-        if (not re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1)(?::[0-9]{1,5})?", host)
-                or self.headers.get("Origin") != "http://" + host
-                or self.headers.get_content_type() != "application/json"):
-            self.send_error(403)
-            return
-        if self.path not in ("/api/review", "/api/disposition"):
-            self.send_error(404)
-            return
         try:
             size = int(self.headers.get("Content-Length", ""))
-            if not 0 < size <= 12000:
-                raise ValueError("备注请求过大。")
-            payload = json.loads(self.rfile.read(size))
+        except ValueError:
+            size = 0
+        # Consume a bounded request body before replying. Closing the Unix
+        # socket with unread client data can discard an otherwise valid 403.
+        body = self.rfile.read(size) if 0 < size <= 12000 else b""
+        if (not self.local_host() or self.headers.get("Origin") != "http://" + self.headers["Host"]
+                or self.headers.get_content_type() != "application/json"):
+            return self.send_error(403)
+        if self.path not in ("/api/review", "/api/disposition"):
+            return self.send_error(405 if self.path in ("/api/report", "/healthz", "/") else 404)
+        try:
+            payload = json.loads(body)
             if not isinstance(payload, dict):
-                raise ValueError("无效的备注请求。")
+                raise ValueError("无效的请求。")
             batch_id = require_id(payload.get("id"))
+        except (ValueError, RecursionError):
+            return self.send_error(400, "请求长度、JSON 或批次 ID 无效。")
+        try:
             with closing(database()) as conn, conn:
+                batch = {"id": batch_id}
+                # Only acknowledgements and task-level edits need derived state.
+                derived = payload.get("ack") == "seen" or (self.path == "/api/disposition" and payload.get("scope"))
+                if derived:
+                    version = conn.execute("pragma data_version").fetchone()[0]
+                    conn.execute("begin")
+                    batch = report(conn, batch_id)["batches"][0]
+                    conn.commit()
                 conn.execute("begin immediate")
-                batch = report(conn, batch_id)["batches"][0]
+                if derived and version != conn.execute("pragma data_version").fetchone()[0]:
+                    raise insights.Conflict("批次状态已有更新，请刷新后重试。")
+                if not conn.execute("select 1 from batches where id=?", (batch_id,)).fetchone():
+                    raise LookupError("批次不存在。")
                 if self.path == "/api/review":
-                    result = {"review": insights.save_review(conn, batch, payload, now())}
+                    row = conn.execute("select * from batch_reviews where batch=?", (batch_id,)).fetchone()
+                    batch["review"] = insights.review_document(row)
                 else:
-                    result = {"disposition": portfolio.change(conn, batch, payload, now(), insights.Conflict)}
-            status, reply = 200, result
+                    row = conn.execute("select * from dispositions where batch=? and scope=''", (batch_id,)).fetchone()
+                    batch["disposition"] = portfolio.disposition(row)
+                try:
+                    if self.path == "/api/review":
+                        result = {"review": insights.save_review(conn, batch, payload, now())}
+                    else:
+                        result = {"disposition": portfolio.change(conn, batch, payload, now(), insights.Conflict)}
+                except insights.Conflict:
+                    raise
+                except (ValueError, TypeError) as error:
+                    raise InvalidRequest(str(error)) from error
         except insights.Conflict as error:
-            status, reply = 409, {"error": str(error)}
-        except LookupError:
-            status, reply = 404, {"error": "批次不存在。"}
-        except (TypeError, ValueError, UnicodeError) as error:
-            status, reply = 400, {"error": str(error)}
-        self.send_body(status, encode(reply).encode(), "application/json; charset=utf-8")
+            return self.send_error(409, str(error))
+        except (json.JSONDecodeError, OSError, sqlite3.Error, KeyError, IndexError, RecursionError):
+            return self.send_error(500, "台账数据暂不可用。")
+        except LookupError as error:
+            return self.send_error(404, str(error))
+        except InvalidRequest as error:
+            return self.send_error(400, str(error))
+        self.send_body(200, encode(result).encode(), JSON_TYPE)
 
     def do_GET(self):
-        if self.headers.get("Host", "").split(":")[0] not in ("127.0.0.1", "localhost"):
-            self.send_error(403)
-            return
-        path = urlsplit(self.path)
+        if not self.local_host():
+            return self.send_error(403)
         try:
+            path = urlsplit(self.path)
             if path.path == "/api/report":
-                with closing(database()) as conn:
-                    data = report(conn, parse_qs(path.query).get("batch", [None])[0])
-                self.send_body(200, encode(data).encode(), "application/json; charset=utf-8")
-                return
+                batch = parse_qs(path.query, keep_blank_values=True).get("batch", [None])[0]
+                if batch is None:
+                    raw, compressed, etag = CACHE.get()
+                    headers = {"ETag": etag, "Vary": "Accept-Encoding"}
+                    tags = {tag.strip() for tag in self.headers.get("If-None-Match", "").split(",")}
+                    if tags.intersection({"*", etag, etag[2:]}):
+                        return self.send_body(304, b"", JSON_TYPE, headers)
+                    if accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                        headers["Content-Encoding"] = "gzip"
+                        raw = compressed
+                    return self.send_body(200, raw, JSON_TYPE, headers)
+                if not ID.fullmatch(batch):
+                    return self.send_error(400, "批次 ID 无效。")
+                with closing(database()) as conn, conn:
+                    conn.execute("begin")
+                    data = report(conn, batch)
+                return self.send_body(200, encode(data).encode(), JSON_TYPE)
             if path.path == "/healthz":
                 with closing(database()) as conn:
-                    conn.execute("select 1")
-                self.send_body(200, b"ok\n", "text/plain; charset=utf-8")
-                return
+                    conn.execute("select 1 from batches limit 1").fetchone()
+                return self.send_body(200, b"ok\n", "text/plain; charset=utf-8")
+            if path.path in ("/api/review", "/api/disposition"):
+                return self.send_error(405)
+            if path.path == "/favicon.ico":
+                return self.send_body(204, b"", "")
             assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}
             if path.path not in assets:
-                self.send_error(404)
-                return
+                return self.send_error(404)
             file, mime = assets[path.path]
             self.send_body(200, (ROOT / file).read_bytes(), mime + "; charset=utf-8")
-        except (LookupError, ValueError) as error:
-            self.send_body(404, encode({"error": str(error)}).encode(), "application/json; charset=utf-8")
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
+        except (ValueError, TypeError, OSError, sqlite3.Error, KeyError, IndexError, AttributeError):
+            self.send_error(500, "台账数据暂不可用。")
+        except LookupError as error:
+            self.send_error(404, str(error))
 
 
 def main():
@@ -309,6 +552,9 @@ def main():
     observation.add_argument("source")
     reporting = commands.add_parser("report", help="read the unified JSON analysis report")
     reporting.add_argument("batch", nargs="?")
+    prune = commands.add_parser("prune-history", help="compact old history, preserving milestones")
+    prune.add_argument("--keep-days", type=int, default=30)
+    prune.add_argument("--keep-per-batch", type=int, default=200)
     server = commands.add_parser("serve")
     server.add_argument("--socket", type=Path, default=ROOT / "ledger.sock")
     args = parser.parse_args()
@@ -324,7 +570,10 @@ def main():
         elif args.command == "observe":
             conn.execute("begin immediate")
             observe(conn, args.batch, args.source, json.load(sys.stdin))
+        elif args.command == "prune-history":
+            print(encode({"removed": prune_history(conn, args.keep_days, args.keep_per_batch)}))
         elif args.command == "report":
+            conn.execute("begin")
             print(encode(report(conn, args.batch)))
 
 
