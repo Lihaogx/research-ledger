@@ -139,6 +139,21 @@ def main():
     observation.add_argument("batch")
     observation.add_argument("host")
     observation.add_argument("snapshot")
+    closing = commands.add_parser("close", help="mark a stopped or finished batch as resolved and cascade non-live attempts")
+    closing.add_argument("batch")
+    closing.add_argument("--reason", default="通过 CLI 确认已停止或完成，移出进行中")
+    closing.add_argument("--type", dest="resolution_type", choices=("confirmed", "fixed", "dismissed"), default="confirmed")
+    closing.add_argument("--scope", default="")
+    closing.add_argument("--no-cascade", action="store_true")
+    archiving = commands.add_parser("archive", help="archive a batch out of the active view and cascade non-live attempts")
+    archiving.add_argument("batch")
+    archiving.add_argument("--reason", default="")
+    archiving.add_argument("--no-cascade", action="store_true")
+    superseding = commands.add_parser("supersede", help="mark an older batch as superseded by a newer registered batch")
+    superseding.add_argument("batch")
+    superseding.add_argument("successor")
+    superseding.add_argument("--reason", default="")
+    superseding.add_argument("--no-cascade", action="store_true")
     launch = commands.add_parser("launch", help="register and run a command on a research host")
     launch.add_argument("manifest")
     launch.add_argument("--host", required=True)
@@ -162,6 +177,22 @@ def main():
             snapshot["observed_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         central("observe", identifier(args.batch), identifier(args.host),
                 input=json.dumps(snapshot, ensure_ascii=False))
+    elif args.command in ("close", "archive", "supersede"):
+        batch = identifier(args.batch)
+        if args.command == "close":
+            scope = identifier(args.scope) if args.scope else ""
+            payload = dict(id=batch, scope=scope, action="resolve", resolution_type=args.resolution_type,
+                           reason=args.reason, cascade_children=(not args.no_cascade and not scope))
+        elif args.command == "archive":
+            payload = dict(id=batch, scope="", action="archive", reason=args.reason,
+                           cascade_children=not args.no_cascade)
+        else:
+            successor = identifier(args.successor)
+            payload = dict(id=batch, scope="", action="resolve", resolution_type="superseded",
+                           successor=successor, reason=args.reason or f"已被 {successor} 替代",
+                           cascade_children=not args.no_cascade)
+        stdout = central("dispose", input=json.dumps(payload, ensure_ascii=False))
+        print(json.dumps(json.loads(stdout), ensure_ascii=False))
     else:
         if not separator or not argv:
             parser.error("launch requires -- followed by an executable and its arguments")

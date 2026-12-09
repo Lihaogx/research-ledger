@@ -563,6 +563,42 @@ class Web(BaseHTTPRequestHandler):
             self.send_error(404, str(error))
 
 
+def dispose_cli(conn, payload):
+    if not isinstance(payload, dict):
+        raise ValueError("disposition payload must be an object")
+    batch_id = require_id(payload.get("id"))
+    scope = payload.get("scope", "")
+    cascade = payload.get("cascade_children", False)
+    if type(cascade) is not bool or not isinstance(scope, str):
+        raise ValueError("无效的处置请求。")
+    for _ in range(3):
+        derived = bool(scope or cascade)
+        batch = {"id": batch_id}
+        if derived:
+            version = conn.execute("pragma data_version").fetchone()[0]
+            conn.execute("begin")
+            batch = report(conn, batch_id)["batches"][0]
+            conn.commit()
+        conn.execute("begin immediate")
+        if derived and version != conn.execute("pragma data_version").fetchone()[0]:
+            conn.rollback()
+            continue
+        if not conn.execute("select 1 from batches where id=?", (batch_id,)).fetchone():
+            raise LookupError("批次不存在。")
+        row = conn.execute("select * from dispositions where batch=? and scope=''", (batch_id,)).fetchone()
+        batch["disposition"] = portfolio.disposition(row)
+        target = batch["disposition"]
+        if scope:
+            task = next((t for t in batch["research"]["tasks"] if t["id"] == scope), None)
+            if task is None:
+                raise LookupError("任务不存在。")
+            target = task["disposition"]
+        request = dict(payload)
+        request.setdefault("revision", target["revision"])
+        return portfolio.change(conn, batch, request, now(), insights.Conflict)
+    raise insights.Conflict("批次状态正在并发更新，请重试。")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Research experiment ledger")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -570,6 +606,7 @@ def main():
     observation = commands.add_parser("observe", help="record a JSON observation from stdin")
     observation.add_argument("batch")
     observation.add_argument("source")
+    commands.add_parser("dispose", help="apply a JSON disposition (archive/resolve/reopen/trash/restore) from stdin")
     reporting = commands.add_parser("report", help="read the unified JSON analysis report")
     reporting.add_argument("batch", nargs="?")
     prune = commands.add_parser("prune-history", help="compact old history, preserving milestones")
@@ -590,6 +627,8 @@ def main():
         elif args.command == "observe":
             conn.execute("begin immediate")
             observe(conn, args.batch, args.source, json.load(sys.stdin))
+        elif args.command == "dispose":
+            print(encode(dispose_cli(conn, json.load(sys.stdin))))
         elif args.command == "prune-history":
             print(encode({"removed": prune_history(conn, args.keep_days, args.keep_per_batch)}))
         elif args.command == "report":

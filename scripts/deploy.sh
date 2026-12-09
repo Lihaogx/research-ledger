@@ -34,7 +34,10 @@ done
 central=(ledger.py portfolio.py insights.py ingest.py probe.py inventory_probe.py host_resources.py
          client.py index.html app.js style.css publish-local.sh WORKFLOW.md)
 collectors=(probe.py inventory_probe.py host_resources.py)
-skill=/Users/yongerg/.codex/skills/autoresearch-execution/scripts/research_ledger.py
+skills=(
+  /Users/yongerg/.codex/skills/autoresearch-execution/scripts/research_ledger.py
+  /Users/yongerg/.gemini/config/plugins/codex-research-skills/skills/autoresearch-execution/scripts/research_ledger.py
+)
 if ((test_first)); then python3 -m unittest; fi
 if [[ $mode != --collectors-only ]]; then
   echo "209:/home/lh/research-ledger/ <- ${central[*]}"
@@ -53,12 +56,15 @@ if [[ $mode != --server-only ]]; then
   done
 fi
 if [[ $mode == all || $sync_skill == 1 ]]; then
-  echo "Mac CLI <- client.py (if installed)"
-  if ((!dry)) && [[ -f $skill ]] && ! cmp -s client.py "$skill"; then
-    staging=$(mktemp "${skill}.XXXXXXXX")
-    trap 'rm -f "$staging"' EXIT
-    install -m 700 client.py "$staging"
-    mv -f "$staging" "$skill"
+  echo "Mac CLI <- client.py (Codex + Antigravity skills, if installed)"
+  if ((!dry)); then
+    for skill in "${skills[@]}"; do
+      if [[ -f $skill ]] && ! cmp -s client.py "$skill"; then
+        staging=$(mktemp "${skill}.XXXXXXXX")
+        install -m 700 client.py "$staging"
+        mv -f "$staging" "$skill"
+      fi
+    done
   fi
 fi
 if [[ $mode != --collectors-only ]]; then
