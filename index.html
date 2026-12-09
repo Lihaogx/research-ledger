@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software" data-radius="soft">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f4ed">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <title>实验台账</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <a class="skip-link" href="#main">跳到实验台账</a>
+      <a href="/" class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>实验台账</a>
+      <div class="top-actions">
+        <a class="source-link" href="#sources-title"><span id="connection-dot" class="dot"></span><span id="connection">连接中</span></a>
+        <button class="button refresh" id="refresh" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell" id="main">
+    <section class="intro" aria-labelledby="page-title">
+      <div class="headline">
+        <h1 id="page-title">科研进展</h1>
+        <p id="scope-line"></p>
+      </div>
+      <div id="headline-stats" class="headline-stats" aria-label="批次概况"></div>
+    </section>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section class="server-section" aria-labelledby="servers-title">
+      <div class="section-head"><div><h2 id="servers-title">服务器资源</h2><p>整机用量 · 每分钟采集 · 内存按可用内存计算</p></div><span id="resource-summary"></span></div>
+      <div id="server-cards" class="server-cards"></div>
+    </section>
+    <div class="workspace">
+      <section class="main-column" aria-labelledby="batch-title">
+        <div class="section-head">
+          <div><h2 id="batch-title">实验批次</h2><p id="batch-caption"></p></div>
+          <div class="export-wrap">
+            <details id="export-menu" class="export">
+              <summary class="button">导出</summary>
+              <div class="menu">
+                <button id="csv" type="button">导出筛选结果 CSV</button>
+                <button id="json" type="button">导出筛选结果 JSON</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <div class="toolbar">
+            <div class="filters" role="group" aria-label="研究视图">
+              <button data-filter="active" type="button" aria-pressed="true">进行中</button>
+              <button data-filter="attention" type="button" aria-pressed="false">待处置</button>
+              <button data-filter="pinned" type="button" aria-pressed="false">已关注</button>
+              <button data-filter="resolved" type="button" aria-pressed="false">已解决</button>
+              <button data-filter="complete" type="button" aria-pressed="false">历史结果</button>
+              <button data-filter="all" type="button" aria-pressed="false">全部</button>
+              <button data-filter="trash" type="button" aria-pressed="false">回收站</button>
+            </div>
+            <div class="table-controls">
+              <label><span class="sr-only">按项目筛选</span><select id="project"><option value="">所有项目</option></select></label>
+              <label><span class="sr-only">按机器筛选</span><select id="host"><option value="">所有机器</option></select></label>
+              <label class="search"><span aria-hidden="true" class="search-icon"></span><input id="search" type="search" aria-label="搜索批次" placeholder="搜索批次"><kbd>/</kbd></label>
+            </div>
+          </div>
+          <div class="history-controls">
+            <label>排序 <select id="sort">
+              <option value="priority">待处置优先</option>
+              <option value="recent">最近变化优先</option>
+              <option value="oldest">最早变化优先</option>
+              <option value="title">按批次名称</option>
+            </select></label>
+            <label>分类 <select id="category">
+              <option value="">所有类别</option>
+              <option value="research">研究批次</option>
+              <option value="attempt">执行回合</option>
+              <option value="delivered">已交付</option>
+              <option value="verified">已核验</option>
+              <option value="computed">计算结束</option>
+              <option value="archived">手工归档</option>
+              <option value="fixed">修复与重试</option>
+              <option value="superseded">已被替代</option>
+              <option value="confirmed">核对并结案</option>
+              <option value="dismissed">无需处理</option>
+            </select></label>
+            <label class="check"><input id="group" type="checkbox">按项目分组</label>
+          </div>
+          <div id="results">
+            <p class="empty">正在读取实验台账…</p>
+          </div>
+        </div>
+      </section>
+      <aside class="rail" aria-label="最近变化与采集">
+        <section aria-labelledby="activity-title" class="rail-section">
+          <div class="rail-head"><h2 id="activity-title">最近变化</h2><span>24 小时</span></div>
+          <div id="activity"></div>
+        </section>
+        <section aria-labelledby="sources-title" class="rail-section">
+          <div class="rail-head"><h2 id="sources-title" tabindex="-1">采集来源</h2><span id="source-caption"></span></div>
+          <div id="sources"></div>
+          <p id="coverage" class="muted"></p>
+        </section>
+        <section aria-labelledby="discoveries-title" class="rail-section">
+          <div class="rail-head"><h2 id="discoveries-title">发现但未登记</h2><span id="discoveries-count"></span></div>
+          <div id="discoveries"></div>
+        </section>
+      </aside>
+    </div>
+    <footer id="updated"></footer>
+  </main>
+  <dialog id="detail" aria-label="批次详情">
+    <header class="drawer-head">
+      <span id="detail-id"></span>
+      <div><button id="actions-shortcut" class="button" type="button">处置</button><button id="share" class="button" type="button">复制链接</button><form method="dialog"><button class="button close" aria-label="关闭批次详情" type="submit">×</button></form></div>
+    </header>
+    <div id="detail-content" class="drawer-content"></div>
+  </dialog>
+  <div id="toast" role="status" class="toast" hidden></div>
+</body>
+</html>
