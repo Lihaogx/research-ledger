@@ -29,6 +29,8 @@ class HTTPTests(LocalLedger):
         super().setUp()
         self.register()
         self.observe(status="failed")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("insert into sources values (?,?,null,'[]')", ("59", ledger.now()))
         (self.root / "index.html").write_bytes((REPO / "index.html").read_bytes())
         cache = ledger.ReportCache()
         change = patch.object(ledger, "CACHE", cache)
@@ -165,6 +167,63 @@ class HTTPTests(LocalLedger):
         self.assertFalse(items["study"]["attention"]["open"])
         self.assertFalse(items["campaign"]["disposition"]["resolved"])
         self.assertTrue(items["campaign"]["research"]["tasks"][0]["disposition"]["resolved"])
+
+    def test_archive_and_resolve_cascade_skip_live_and_closed_children(self):
+        for action in ("archive", "resolve"):
+            with self.subTest(action=action):
+                self.register(action)
+                for kind in ("stale", "live", "closed", "trash", "archived", "waiting"):
+                    child = action + "-" + kind
+                    self.register(child, campaign_id=action, task_id="task", task_title="trial")
+                    if kind in ("closed", "trash", "archived"):
+                        prior = {"closed":"resolve","trash":"trash","archived":"archive"}[kind]
+                        self.assertEqual(self.post("disposition", dict(id=child, revision=0, action=prior, reason="earlier"))[0], 200)
+                    elif kind != "waiting":
+                        self.observe(child, observed_at=ledger.now() if kind == "live" else "2020-01-01")
+                payload = dict(id=action, revision=0, action=action, reason="cleanup", cascade_children=True)
+                if action == "resolve":
+                    payload.update(successor="study", resolution_type="superseded")
+                self.assertError(self.post("disposition", dict(payload, revision=1)), 409)
+                self.assertEqual(self.post("disposition", payload)[0], 200)
+                self.assertError(self.post("disposition", payload), 409)
+                affected = self.query("select batch,revision from disposition_events where reason='cleanup'")
+                self.assertEqual({r["batch"] for r in affected if r["batch"].startswith(action)},
+                                 {action, action+"-stale", action+"-waiting"})
+                child = self.report(action+"-stale")["batches"][0]["disposition"]
+                if action == "resolve":
+                    self.assertEqual((child["resolved"], child["successor"], child["resolution_type"]), (True,"study","superseded"))
+                else:
+                    self.assertEqual(child["visibility"], "archived")
+                self.assertEqual(self.report(action+"-live")["batches"][0]["liveness"], "live")
+
+    def test_cascade_validation_atomic_rollback_and_opt_in(self):
+        self.register("child", campaign_id="study", task_id="task", task_title="trial")
+        payload = dict(id="study", revision=0, action="archive", cascade_children=True)
+        for invalid in (dict(scope="task"), dict(cascade_children="yes"), dict(action="trash")):
+            self.assertError(self.post("disposition", dict(payload, **invalid)), 400)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""create trigger reject_child before insert on disposition_events
+                            when new.batch='child' begin select raise(abort, 'test failure'); end""")
+        self.assertError(self.post("disposition", payload), 500)
+        self.assertEqual(self.query("select * from disposition_events"), [])
+        self.assertEqual(self.query("select * from dispositions"), [])
+        self.assertEqual(self.post("disposition", dict(payload, cascade_children=False))[0], 200)
+        self.assertEqual(self.query("select batch from dispositions"), [{"batch":"study"}])
+
+    def test_fresh_child_heartbeat_racing_with_cascade(self):
+        self.register("child", campaign_id="study", task_id="task", task_title="trial")
+        self.observe("child", observed_at="2020-01-01")
+        original = ledger.report
+        def report_then_heartbeat(*args):
+            result = original(*args)
+            self.observe("child")
+            return result
+        payload = dict(id="study", revision=0, action="archive", cascade_children=True)
+        with patch.object(ledger, "report", side_effect=report_then_heartbeat):
+            self.assertError(self.post("disposition", payload), 409)
+        self.assertEqual(self.query("select * from disposition_events"), [])
+        self.assertEqual(self.post("disposition", payload)[0], 200)
+        self.assertEqual(self.query("select batch from dispositions"), [{"batch":"study"}])
 
     def test_report_computation_does_not_hold_writer_lock(self):
         original = ledger.report

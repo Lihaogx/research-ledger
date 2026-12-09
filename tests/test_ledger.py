@@ -35,6 +35,8 @@ class LedgerTests(LocalLedger):
         with closing(sqlite3.connect(self.db)) as old, old:
             old.executescript("""
                 create table batches(id text primary key,manifest text not null,created text not null);
+                create table sources(host text primary key,checked text not null,error text,discoveries text not null);
+                insert into sources values ('59','2020-01-01',null,'[]');
                 create table history(seq integer primary key,batch text not null,source text not null,
                                      at text not null,summary text not null);
             """)
@@ -50,6 +52,7 @@ class LedgerTests(LocalLedger):
         self.assertEqual(batch["title"], "old")
         self.assertEqual(batch["velocity"], {"hour":{"kind":"delta","value":3},"day":{"kind":"delta","value":6}})
         self.assertEqual([e["done"] for e in batch["history"]], [7,4,1])
+        self.assertEqual(self.report()["sources"][0]["unregistered"], [])
 
     def test_register_idempotent_validation_and_cli(self):
         self.assertEqual(self.register(), self.register())
@@ -161,3 +164,131 @@ class LedgerTests(LocalLedger):
             ingest.ingest("59", packet)
         with redirect_stdout(io.StringIO()):
             ingest.ingest("local", packet)
+
+    def test_unregistered_reports_are_bounded_and_replaced_per_host(self):
+        self.register()
+        sample = {"observed_at": ledger.now(), "status": "running"}
+        leftovers = {f"old-{i}": sample for i in range(55)}
+        packet = dict(errors={}, discoveries=[], observations=leftovers)
+        with redirect_stdout(io.StringIO()):
+            ingest.ingest("58", dict(packet, observations={"other": sample}))
+            ingest.ingest("59", dict(packet, observations={**leftovers, "study": sample}))
+        host = self.report()["sources"][1]
+        self.assertEqual((host["freshness"], host["error"]), ("live", None))
+        self.assertEqual(set(host["unregistered"]), set(list(leftovers)[:50]))
+        self.assertFalse(self.report("study")["batches"][0]["parts"][0]["collection_issue"])
+        with redirect_stdout(io.StringIO()):
+            ingest.ingest("59", dict(packet, errors={"probe":"timeout"}, observations={"old-9":sample, "study":{}}))
+        other, host = self.report()["sources"]
+        self.assertEqual(other["unregistered"], ["other"])
+        self.assertEqual(host["unregistered"], ["old-9"])
+        self.assertEqual(host["freshness"], "error")
+        self.assertIn("study:", host["error"])
+        self.assertIn("probe: timeout", host["error"])
+        self.assertNotIn("old-9", host["error"])
+        with redirect_stdout(io.StringIO()):
+            ingest.ingest("59", dict(packet, observations={}))
+        self.assertEqual(self.report()["sources"][1]["unregistered"], [])
+
+    def test_manual_collection_health_depends_on_host(self):
+        for batch, status in (("manual","paused"), ("blocked","blocked"), ("done","delivered"), ("historic","running")):
+            self.register(batch, archived=batch == "historic")
+            self.observe(batch, status=status)
+        with closing(ledger.database()) as conn, conn:
+            conn.execute("update observations set seen='2020-01-01'")
+        def issues():
+            return {b["id"] for b in self.report()["batches"] if b["parts"][0]["collection_issue"]}
+        self.assertEqual(issues(), {"manual","blocked"})
+        with closing(ledger.database()) as conn, conn:
+            conn.execute("insert into sources values ('59',?,null,'[]')", (ledger.now(),))
+        self.assertEqual(issues(), set())
+        for minutes, error in ((5,None), (0,"probe failed")):
+            with closing(ledger.database()) as conn, conn:
+                checked = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+                conn.execute("update sources set checked=?, error=?", (checked.isoformat(), error))
+            self.assertEqual(issues(), {"manual","blocked"})
+
+    def test_heartbeat_thresholds_sort_and_recovery(self):
+        now = datetime.now(timezone.utc)
+        for batch, status, minutes, override, expected in (
+                ("recent", "running", 119, None, "live"), ("boundary", "submitted", 120, None, "stalled"),
+                ("lower-bound", "running", 14, 1, "live"), ("upper-bound", "running", 10080, 99999, "stalled"),
+                ("custom", "running", 16, 15, "stalled"), ("queued", "waiting", 200, None, "waiting")):
+            self.register(batch, **({"stale_after_minutes":override} if override else {}))
+            self.observe(batch, status=status, observed_at=(now - timedelta(minutes=minutes)).isoformat())
+            item = self.report(batch)["batches"][0]
+            self.assertEqual(item["liveness"], expected)
+            part = item["parts"][0]
+            self.assertEqual(part["heartbeat_age_minutes"], minutes)
+            self.assertEqual(part["stale_running"], expected == "stalled")
+            reasons = {r["code"]:r for r in item["attention"]["reasons"]}
+            self.assertEqual("stalled" in reasons, expected == "stalled")
+            if expected == "stalled":
+                self.assertEqual(reasons["stalled"], dict(code="stalled", level=2, label="疑似已停（长时间无心跳）", hosts=["59"]))
+        ranks = [{"live":0,"waiting":1,"stalled":2}[b["liveness"]] for b in self.report()["batches"]]
+        self.assertEqual(ranks, sorted(ranks))
+        self.observe("boundary", status="submitted")
+        item = self.report("boundary")["batches"][0]
+        self.assertEqual(item["liveness"], "live")
+        self.assertNotIn("stalled", item["attention"]["signature"])
+
+    def test_terminal_campaigns_need_live_children_for_active_count(self):
+        for status in ("computed", "verified", "delivered"):
+            self.register(status, research={"tasks":[{"id":"task","title":"follow-up","issue":"check results"}]})
+            self.observe(status, status=status)
+        self.register("child", campaign_id="delivered", task_id="task", task_title="follow-up")
+        self.observe("child", status="submitted", observed_at="2020-01-01")
+        (self.root / "research_catalog.json").write_text(json.dumps({"batches":{"delivered":{"primary_attempt":"child"}}}))
+        report = self.report("delivered")
+        parent = report["batches"][0]
+        self.assertEqual(parent["summary"]["status"], "delivered")
+        self.assertEqual((parent["live_execution"], parent["stale_execution"], parent["active_execution"]), (0,1,1))
+        self.assertEqual((report["counts"]["active"], report["counts"]["complete"], report["counts"]["attention"]), (0,3,3))
+        self.observe("child")
+        report = self.report("delivered")
+        self.assertEqual(report["batches"][0]["liveness"], "live")
+        self.assertEqual(report["counts"]["active"], 1)
+        with closing(ledger.database()) as conn, conn:
+            record = dict(ledger.portfolio.EMPTY, resolved=True)
+            conn.execute("insert into dispositions values ('delivered','task',1,?,?)", (json.dumps(record), ledger.now()))
+        report = self.report("delivered")
+        self.assertEqual((report["counts"]["active"],report["batches"][0]["liveness"]), (0,"ended"))
+
+    def test_multihost_progress_and_latest_heartbeat_on_primary(self):
+        self.register("parent")
+        self.register("study", hosts=["247", "248"], campaign_id="parent", task_id="gpu", task_title="GPU")
+        (self.root / "research_catalog.json").write_text(json.dumps({"batches":{"parent":{"primary_attempt":"study"}}}))
+        with closing(ledger.database()) as conn, conn:
+            for host, done, total, at in (("247",7791,10027,"2020-01-01"), ("248",5450,7171,ledger.now())):
+                ledger.observe(conn, "study", host, dict(status="running", done=done, total=total, failed=0,
+                               running=1, observed_at=at, progress_summary=f"{done}/{total}"))
+        for item in self.report()["batches"]:
+            self.assertEqual(item["research"]["progress"], "247 + 248 合计 13,241 / 17,198 · 运行中 2 · 失败 0")
+            self.assertEqual([p["progress_summary"] for p in item["parts"]], ["7791/10027","5450/7171"])
+            self.assertEqual([p["stale_running"] for p in item["parts"]], [True,False])
+            self.assertEqual(item["liveness"], "live")
+
+    def test_duplicate_primary_prefers_live_then_progress_then_recency(self):
+        for batch in ("empty", "new", "progress", "live"):
+            self.register(batch, title="same")
+        self.register("other", title="same", project="other")
+        self.register("attempt", title="same", campaign_id="empty", task_id="trial", task_title="trial")
+        self.register("historic", title="same", archived=True)
+        self.observe("new", status="waiting", done=1)
+        self.observe("progress", status="waiting", done=2)
+        self.observe("live", done=0)
+        def duplicates():
+            return {b["id"]:b["duplicate_of"]["id"] for b in self.report()["batches"] if "duplicate_of" in b}
+        self.assertEqual(duplicates(), {"empty":"live","new":"live","progress":"live"})
+        with closing(ledger.database()) as conn, conn:
+            record = dict(ledger.portfolio.EMPTY, visibility="archived")
+            conn.execute("insert into dispositions values ('live','',1,?,?)", (json.dumps(record), ledger.now()))
+        self.assertEqual(duplicates(), {"empty":"progress","new":"progress"})
+        self.observe("new", status="waiting", done=2)
+        with closing(ledger.database()) as conn, conn:
+            conn.execute("update observations set change_at='2020-01-01' where batch='progress'")
+        self.assertEqual(duplicates()["progress"], "new")
+        with closing(ledger.database()) as conn, conn:
+            conn.execute("update observations set change_at='2020-01-01' where batch='new'")
+            conn.execute("update batches set created='2019-01-01' where id='new'")
+        self.assertEqual(duplicates()["new"], "progress")

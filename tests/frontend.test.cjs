@@ -15,6 +15,10 @@ function browser() {
       addEventListener(type, fn) { this.handlers[type] = fn; },
       replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
       append(...nodes) { for (const child of nodes) { child.parent = this; this.children.push(child); } },
+      insertRow() { const row = element(); this.append(row); return row; },
+      insertCell() { const cell = element(); this.append(cell); return cell; },
+      createTHead() { const head = element(); this.append(head); return head; },
+      createTBody() { const body = element(); this.append(body); return body; },
       after(child) { child.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this)+1,0,child); },
       removeAttribute(key) { delete this.attributes[key]; },
       setAttribute(key, value) { this.attributes[key] = value; },
@@ -51,7 +55,7 @@ function browser() {
     back() { historyCalls.push("back"); },
   };
   const context = vm.createContext({document, window:{addEventListener() {}}, location, history, URL, Intl,
-    fetch(url) { return new Promise(resolve => requests.push({url,resolve})); },
+    fetch(url, options) { return new Promise(resolve => requests.push({url,options,resolve})); },
     setInterval() {}, setTimeout(fn) { timers.set(++timerId,fn); return timerId; }, clearTimeout(id) { timers.delete(id); }
   });
   const run = code => vm.runInContext(code,context);
@@ -114,7 +118,7 @@ test("redrawing server and source cards preserves the expanded details and host 
   const {run,get} = browser();
   run(`report = {generated_at:"2025-01-01T00:00:00Z", activity:[], batches:[],
     counts:{attention:2, root_count:0, unhealthy_sources:1, discovered:0}, sources:[
-    {host:"59", freshness:"live", discoveries:[], resources:{observed_at:"2025-01-01T00:00:00Z",
+    {host:"59", freshness:"live", discoveries:[], unregistered:["old"], resources:{observed_at:"2025-01-01T00:00:00Z",
       cpu:{cores:4,load:[5,3,2],percent:100}, memory:{percent:91}, gpus:[
         {index:0,name:"A",temperature:82,percent:20,total_mib:40000,used_mib:20000,
          processes:[{pid:10,user:"test",program:"python"}]}]}},
@@ -122,9 +126,15 @@ test("redrawing server and source cards preserves the expanded details and host 
     drawRows = () => {}; markupReport();`);
   get("#server-cards").querySelector(".gpu-processes").open = true;
   get("#sources").querySelector(".source-problem").open = true;
+  const files = get("#sources").querySelector(".unregistered-reports");
+  assert.match(files.children[0].textContent, /未登记的报告文件/);
+  assert.equal(files.children[1].textContent,"old");
+  assert.equal(files.parent.querySelector(".source-problem"),undefined);
+  files.open = true;
   run("markupReport()");
   assert.equal(get("#server-cards").querySelector(".gpu-processes").open,true);
   assert.equal(get("#sources").querySelector(".source-problem").open,true);
+  assert.equal(get("#sources").querySelector(".unregistered-reports").open,true);
   const card = get("#server-cards").querySelector(".server-card");
   assert.deepEqual(Array.from(card.querySelectorAll(".warning-pill"), el => el.textContent),
     ["高温 GPU","高内存","高 CPU 负载"]);
@@ -136,4 +146,94 @@ test("redrawing server and source cards preserves the expanded details and host 
   assert.equal(header.attributes["aria-pressed"],"true");
   header.handlers.click();
   assert.equal(get("#host").value,"");
+});
+
+function batch(id, liveness, status, extra = {}) {
+  return {id, title:id, project:"p", liveness, summary:{status}, hosts:["59"], parts:[], research:{},
+    review:{}, disposition:{visibility:"visible",revision:4}, attention:{open:false, reasons:[]},
+    last_change:"2026-01-01", history_time:"2026-01-01", ...extra};
+}
+function setBatches(run, batches) {
+  run("report = {batches:" + JSON.stringify(batches) + "}; drawRows()");
+}
+test("active defaults to fresh runs, filters matching live count, and keeps finished issues in history", () => {
+  const {run,get} = browser();
+  const issue = {open:true,reasons:[{code:"research:check",level:2}]};
+  setBatches(run, [
+    batch("stale","stalled","running",{heartbeat_age_minutes:5760}), batch("waiting","waiting","blocked"),
+    batch("ended","ended","delivered",{attention:issue,active_execution:1}),
+    batch("also-live","live","computed",{live_execution:1,project:"q"}),
+    batch("fresh","live","submitted",{last_change:"2026-02-01"}),
+  ]);
+  const ids = () => Array.from(run("rows.map(x=>x.id)"));
+  assert.equal(get("#sort").value,"live");
+  assert.deepEqual(ids(),["fresh","also-live","waiting","stale"]);
+  assert.equal(get("#only-live").textContent, "仅看实时在跑 (2)");
+  assert.equal(get("#results").querySelector(".stalled").children[1].textContent,"疑似已停");
+  assert.ok(get("#results").querySelectorAll(".row-meta").some(el => el.textContent === "4 天前最后心跳"));
+  assert.equal(get("#results").querySelector(".live").children[1].textContent,"实时运行中");
+  get("#group").checked = true;
+  run("drawRows()");
+  assert.deepEqual(ids(),["fresh","also-live","waiting","stale"]);
+  get("#only-live").handlers.click();
+  assert.deepEqual(ids(),["fresh","also-live"]);
+  assert.equal(get("#only-live").attributes["aria-pressed"],"true");
+  assert.match(run("location.href"), /live=1/);
+  get("#project").value = "q";
+  run("applyFilter()");
+  assert.equal(get("#only-live").textContent, "仅看实时在跑 (1)");
+  get("#project").value = "";
+  get("#all-active").handlers.click();
+  assert.equal(ids().length,4);
+  run('switchView("attention")');
+  assert.equal(get("#live-filter").hidden,true);
+  assert.deepEqual(ids(),["ended"]);
+  run('switchView("complete")');
+  assert.deepEqual(ids().sort(),["also-live","ended"]);
+  run('switchView("active"); report.batches[0].attention={open:true,reasons:[{code:"stalled",level:2}]}; $("#sort").value="priority"; drawRows()');
+  assert.equal(ids()[0],"stale");
+});
+
+test("inline archive, stop and supersede post once without opening the drawer", async () => {
+  for (const [label,fields] of [
+    ["归档",{action:"archive"}],
+    ["已停",{action:"resolve",resolution_type:"confirmed",reason:"确认已停止运行，移出进行中"}],
+    ["归档旧项",{action:"resolve",resolution_type:"superseded",reason:"已被更新同名批次替代",successor:"new"}],
+  ]) {
+    const {run,get,requests} = browser();
+    setBatches(run,[batch("old","stalled","running",{duplicate_of:{id:"new"}})]);
+    assert.equal(get("#results").querySelector(".duplicate-badge").textContent,"已有更新同名批次");
+    const buttons = get("#results").querySelectorAll(".row-action");
+    let stopped = false;
+    const done = buttons.find(el => el.textContent === label).handlers.click({stopPropagation() { stopped = true; }});
+    assert.equal(stopped,true);
+    assert.ok(buttons.every(el => el.disabled));
+    assert.equal(requests.length,2);
+    const post = requests[1];
+    assert.equal(post.url,"/api/disposition");
+    assert.equal(post.options.method,"POST");
+    assert.deepEqual(JSON.parse(post.options.body),{id:"old",revision:4,cascade_children:true,...fields});
+    post.resolve({ok:true,json:async () => ({disposition:{}})});
+    await done;
+    assert.match(get("#toast").textContent,/历史结果中恢复/);
+    assert.ok(!get("#detail").open);
+    assert.equal(run("pendingReload"),true);
+  }
+});
+
+test("stop availability follows state and failed edits show the server message", async () => {
+  const {run,get,requests} = browser();
+  for (const [status,canStop] of [["running",false],["registered",true],["blocked",true],["waiting",false]]) {
+    setBatches(run,[batch("study",status === "running" ? "live" : "waiting",status)]);
+    assert.equal(get("#results").querySelectorAll(".row-action").some(el => el.textContent === "已停"),canStop);
+  }
+  const archive = get("#results").querySelector(".row-action");
+  const done = archive.handlers.click({stopPropagation() {}});
+  requests[1].resolve({ok:false,json:async () => ({error:"处置记录已有更新"})});
+  await done;
+  assert.equal(get("#toast").textContent,"处置记录已有更新");
+  assert.equal(archive.disabled,false);
+  run('filter = "complete"');
+  setBatches(run,[batch("study","ended","running",{disposition:{visibility:"archived"}})]);
+  assert.equal(get("#results").querySelectorAll(".row-action").length,0);
 });

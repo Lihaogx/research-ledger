@@ -125,6 +125,14 @@ kbd { font:11px var(--mono); color:var(--muted); border:1px solid var(--line); b
   line-height:1.2; white-space:nowrap; }
 .state i { background:currentColor; }
 .state.running,.state.submitted { color:var(--blue); }
+.state.live { color:#087447; }
+.state.stalled { color:#946016; }
+.row-actions { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+.row-action,.duplicate-badge { font-size:12px; border-radius:4px; }
+.row-action { color:var(--muted); background:transparent; border:1px solid var(--line); padding:3px 7px; }
+.row-action:is(:hover,:focus-visible) { color:var(--ink); background:var(--wash); }
+.duplicate-badge { display:inline-block; color:var(--warn); background:#f7efde; padding:1px 5px; margin-top:5px; }
+.live-filter { border:1px solid var(--line); border-radius:var(--r-control); padding:2px; }
 .state.failed { color:var(--bad); }.state.blocked,.state.unknown { color:var(--warn); }
 .state.verified,.state.computed,.state.delivered,.state.done { color:var(--accent); }
 .counter { display:block; white-space:normal; font-size:13px; color:var(--ink); letter-spacing:-.035em; }
@@ -147,7 +155,7 @@ progress::-moz-progress-bar { background:#5a856d; border-radius:4px; }
 .activity-link span { font-size:12px; overflow-wrap:anywhere; }
 .source-row { display:grid; grid-template-columns:8px minmax(0,1fr) auto; align-items:center; gap:8px; padding-block:5px; font-size:13px; }
 .source-row time { text-align:right; }
-.source-problem { grid-column:2 / -1; }
+.source-problem,.unregistered-reports { grid-column:2 / -1; }
 #coverage { margin-top:8px; }
 .discovery { border-top:1px solid var(--line); padding:8px 0; }
 footer { color:var(--muted); border-top:1px solid var(--line); padding:13px 0 22px; text-align:right; font-size:13px; }

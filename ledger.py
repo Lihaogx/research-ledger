@@ -25,6 +25,11 @@ DB = Path(os.environ.get("RESEARCH_LEDGER_DB", ROOT / "ledger.sqlite3"))
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
 STATES = {"paused", "registered", "submitted", "running", "waiting", "blocked", "failed",
           "computed", "verified", "delivered", "unknown"}
+STALE_RUNNING_MINUTES = 120
+
+
+class UnregisteredBatch(ValueError):
+    pass
 
 
 def now():
@@ -92,6 +97,9 @@ def initialize(conn):
         create table if not exists host_resources (host text primary key, snapshot text not null);
         create table if not exists sources (
             host text primary key, checked text not null, error text, discoveries text not null
+        );
+        create table if not exists unregistered_reports (
+            host text not null, batch text not null, seen text not null, primary key(host, batch)
         );
     """)
     insights.initialize(conn)
@@ -177,7 +185,8 @@ def observe(conn, batch, source, value):
     require_id(source)
     record = conn.execute("select manifest from batches where id=?", (batch,)).fetchone()
     if not record:
-        raise ValueError(f"unregistered batch {batch}")
+        validate_sample(value)
+        raise UnregisteredBatch(f"unregistered batch {batch}")
     if source not in json.loads(record["manifest"])["hosts"]:
         raise ValueError(f"{source} is not registered for {batch}")
     serialized = validate_sample(value)
@@ -263,8 +272,14 @@ def report(conn, batch_id=None):
     detailed = {batch_id, primary}
     sources = {}
     for row in conn.execute("select * from sources order by host"):
+        source_age = insights.age(checked_at, row["checked"])
+        freshness = "error" if row["error"] else "stale" if source_age is None or source_age >= 5 else "live"
         sources[row["host"]] = {"host": row["host"], "checked": row["checked"], "error": row["error"],
-                                "discoveries": json.loads(row["discoveries"])}
+                                "age_minutes": source_age, "freshness": freshness,
+                                "discoveries": json.loads(row["discoveries"]), "unregistered": []}
+    for row in conn.execute("select host,batch from unregistered_reports order by host,batch"):
+        if row["host"] in sources:
+            sources[row["host"]]["unregistered"].append(row["batch"])
     for resource in conn.execute("select host,snapshot from host_resources"):
         if resource["host"] in sources:
             sources[resource["host"]]["resources"] = json.loads(resource["snapshot"])
@@ -274,18 +289,22 @@ def report(conn, batch_id=None):
     batches = []
     for row in conn.execute("select * from batches order by created desc, id"):
         manifest = json.loads(row["manifest"])
+        threshold = manifest.get("stale_after_minutes", STALE_RUNNING_MINUTES)
+        threshold = max(15, min(10080, threshold)) if type(threshold) is int else STALE_RUNNING_MINUTES
         parts = []
         for obs in observations[row["id"]]:
             sample = json.loads(obs["sample"])
             if row["id"] not in detailed:
                 sample.pop("tasks", None)
             source_status = sources.get(obs["source"], {})
-            seconds = (checked_at - datetime.fromisoformat(obs["seen"])).total_seconds()
-            terminal = sample.get("status") in {"computed", "verified", "delivered"}
+            heartbeat_age = insights.age(checked_at, sample.get("observed_at") or obs["change_at"])
+            terminal = sample.get("status") in insights.TERMINAL
             historic = manifest.get("archived", False)
             parts.append(dict(sample, host=obs["source"], collected_at=obs["seen"], change_at=obs["change_at"],
-                              collection_issue=(bool(source_status.get("error")) or seconds >= 300)
-                              if not terminal and not historic else False))
+                              heartbeat_age_minutes=heartbeat_age,
+                              stale_running=(sample["status"] in insights.EXECUTING and heartbeat_age is not None
+                                             and heartbeat_age >= threshold),
+                              collection_issue=not terminal and not historic and source_status.get("freshness") != "live"))
         item = dict(manifest, created=row["created"], parts=parts, summary=aggregate(parts, manifest),
                     last_change=manifest.get("completed_on") or (
                     max((part.get("observed_at") or part["change_at"] for part in parts), default=row["created"])
@@ -297,9 +316,9 @@ def report(conn, batch_id=None):
                 for event in conn.execute("select * from history where batch=? order by seq desc limit 80", (row["id"],))
             ]
         batches.append(item)
-    dispositions = portfolio.prepare(conn, batches, catalog)
+    portfolio.prepare(conn, batches, catalog)
     activity, unhealthy = insights.enrich(conn, batches, sources, checked_at)
-    by_id = portfolio.enrich(batches, dispositions)
+    by_id = portfolio.enrich(batches)
     recent = {}
     for event in activity:
         item = by_id[event["id"]]
@@ -461,8 +480,9 @@ class Web(BaseHTTPRequestHandler):
         try:
             with closing(database()) as conn, conn:
                 batch = {"id": batch_id}
-                # Only acknowledgements and task-level edits need derived state.
-                derived = payload.get("ack") == "seen" or (self.path == "/api/disposition" and payload.get("scope"))
+                # Read graph-dependent edits from one snapshot and recheck it under the write lock.
+                derived = payload.get("ack") == "seen" or (self.path == "/api/disposition" and
+                          (payload.get("scope") or payload.get("cascade_children") is True))
                 if derived:
                     version = conn.execute("pragma data_version").fetchone()[0]
                     conn.execute("begin")

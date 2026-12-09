@@ -67,7 +67,12 @@
             </div>
           </div>
           <div class="history-controls">
+            <div id="live-filter" class="filters live-filter" role="group" aria-label="运行状态">
+              <button id="all-active" type="button" aria-pressed="true">全部进行中</button>
+              <button id="only-live" type="button" aria-pressed="false">仅看实时在跑</button>
+            </div>
             <label>排序 <select id="sort">
+              <option value="live">实时运行优先</option>
               <option value="priority">待处置优先</option>
               <option value="recent">最近变化优先</option>
               <option value="oldest">最早变化优先</option>

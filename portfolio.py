@@ -1,7 +1,10 @@
 """Read the research structure alongside immutable launch and observation records."""
+from collections import defaultdict
 from copy import deepcopy
 import json
 import re
+
+from insights import EXECUTING, TERMINAL
 
 EMPTY = {"revision": 0, "visibility": "visible", "resolved": False, "reason": "", "successor": "", "resolution_type": ""}
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
@@ -69,7 +72,11 @@ def disposition(row):
     return dict(json.loads(row["document"]), revision=row["revision"], updated=row["updated"]) if row else EMPTY.copy()
 
 
-def graph(batches, catalog):
+def is_current(record):
+    return record["visibility"] == "visible" and not record["resolved"]
+
+
+def graph(batches, catalog, records):
     cards = catalog.get("batches", {})
     attempts = catalog.get("attempts", {})
     by_id = {item["id"]:item for item in batches}
@@ -96,7 +103,12 @@ def graph(batches, catalog):
     for item in batches:
         primary_id = cards.get(item["id"], {}).get("primary_attempt")
         primary = by_id.get(primary_id)
-        if primary and primary.get("execution_of", {}).get("campaign") == item["id"]:
+        binding = primary.get("execution_of", {}) if primary else {}
+        aliases = cards.get(item["id"], {}).get("task_aliases", {})
+        primary_scope = aliases.get(binding.get("task"), binding.get("task"))
+        if (binding.get("campaign") == item["id"] and item["summary"]["status"] not in TERMINAL
+                and not primary.get("archived") and is_current(records.get((primary_id, ""), EMPTY))
+                and is_current(records.get((item["id"], primary_scope), EMPTY))):
             for key in ("summary","parts","last_change","velocity"):
                 if key in primary:
                     item[key] = deepcopy(primary[key])
@@ -129,13 +141,12 @@ def graph(batches, catalog):
 
 def prepare(conn, batches, catalog):
     """Resolve operational identity before computing alerts or progress changes."""
-    graph(batches, catalog)
     records = {(row["batch"], row["scope"]): disposition(row)
                for row in conn.execute("select * from dispositions")}
+    graph(batches, catalog, records)
     by_id = {item["id"]: item for item in batches}
     def current(batch, scope=""):
-        d = records.get((batch, scope), EMPTY)
-        return d["visibility"] == "visible" and not d["resolved"]
+        return is_current(records.get((batch, scope), EMPTY))
     for item in batches:
         if item.get("primary_attempt") or item.get("parts") or item.get("execution_of"):
             continue
@@ -145,7 +156,7 @@ def prepare(conn, batches, catalog):
             if not current(item["id"], task["id"]):
                 continue
             candidates = [by_id[a["id"]] for a in task.get("attempts", [])
-                          if current(a["id"])]
+                          if current(a["id"]) and not by_id[a["id"]].get("archived")]
             if not candidates:
                 missing += 1
             children.extend(candidates)
@@ -167,7 +178,41 @@ def prepare(conn, batches, catalog):
         item["research"]["progress"] = summary
         if not item["research"]["unit"] and not item["research"]["scientific_groups"]:
             item["research"]["unit"] = "各子任务分别计数"
-    return records
+    classify_liveness(batches, by_id, records)
+
+
+def classify_liveness(batches, by_id, records):
+    # Execution attempts are leaves. Classify them before rolling up their owners.
+    for item in sorted(batches, key=lambda b: not b.get("execution_of")):
+        item["disposition"] = records.get((item["id"], ""), EMPTY.copy())
+        children = []
+        for task in item["research"]["tasks"]:
+            task["disposition"] = records.get((item["id"], task["id"]), EMPTY.copy())
+            for attempt in task.get("attempts", []):
+                child = by_id[attempt["id"]]
+                attempt["liveness"] = child["liveness"]
+                attempt["disposition"] = child["disposition"]
+                if is_current(task["disposition"]) and is_current(child["disposition"]) and not child.get("archived"):
+                    children.append(child)
+        item["live_execution"] = sum(c["liveness"] == "live" for c in children)
+        item["stale_execution"] = sum(c["liveness"] == "stalled" for c in children)
+        item["active_execution"] = sum(c["liveness"] != "ended" for c in children)
+        running = [p for p in item["parts"] if p["status"] in EXECUTING]
+        ages = [p["heartbeat_age_minutes"] for p in running]
+        ages.extend(c["heartbeat_age_minutes"] for c in children if c["liveness"] in {"live", "stalled"})
+        item["heartbeat_age_minutes"] = min((a for a in ages if a is not None), default=None)
+        status = item["summary"]["status"]
+        if item.get("archived") or not is_current(item["disposition"]):
+            state = "ended"
+        elif item["live_execution"] or (status not in TERMINAL and any(not p["stale_running"] for p in running)):
+            state = "live"
+        elif status in EXECUTING or item["stale_execution"]:
+            state = "stalled"
+        elif status in TERMINAL:
+            state = "ended"
+        else:
+            state = "waiting"
+        item["liveness"] = state
 
 
 
@@ -205,10 +250,8 @@ def scientific_progress(batches):
             item["research"]["unit"] = f"{len(groups)} 组研究分别验收（{'、'.join(groups)}）" if groups else ""
 
 
-def enrich(batches, records):
+def enrich(batches):
     by_id = {item["id"]:item for item in batches}
-    for item in batches:
-        item["disposition"] = records.get((item["id"],""), EMPTY.copy())
     for item in batches:
         d = item["disposition"]
         primary = by_id.get(item.get("primary_attempt"))
@@ -217,24 +260,17 @@ def enrich(batches, records):
         elif item.get("summary_source") == "children":
             item["velocity"] = {"hour":{"kind":"unavailable"}, "day":{"kind":"unavailable"}}
         own_reasons = item["attention"]["reasons"]
-        active_execution = 0
         for task in item["research"]["tasks"]:
-            task["disposition"] = records.get((item["id"],task["id"]), EMPTY.copy())
-            unresolved = (task["disposition"]["visibility"] == "visible" and not task["disposition"]["resolved"])
+            unresolved = is_current(task["disposition"])
             if task.get("issue") and unresolved:
                 own_reasons.append(dict(code="research:" + task["id"], level=2,
                                         label=task["issue"], hosts=item["hosts"]))
             for attempt in task.get("attempts", []):
                 child = by_id[attempt["id"]]
-                child_disposition = child["disposition"]
-                attempt["disposition"] = child_disposition
-                ongoing = child_disposition["visibility"] == "visible" and not child_disposition["resolved"]
-                if unresolved and ongoing and child["summary"]["status"] in {"running","submitted","waiting","registered"}:
-                    active_execution += 1
+                ongoing = is_current(attempt["disposition"])
                 if unresolved and ongoing and child["attention"]["reasons"] and child["id"] != item.get("primary_attempt"):
                     own_reasons.append(dict(code="attempt:" + attempt["id"], level=2,
                                             label="执行回合待核对 · " + task["title"], hosts=attempt["host"]))
-        item["active_execution"] = active_execution
         signature = "|".join(f"{r['code']}:" + ",".join(r["hosts"]) for r in own_reasons)
         item["attention"]["signature"] = signature
         item["attention"]["acknowledged"] = bool(signature and signature == item["review"]["acknowledged"])
@@ -243,23 +279,47 @@ def enrich(batches, records):
         when = d.get("updated","") if d["resolved"] or d["visibility"] != "visible" else ""
         item["history_time"] = max(when, item["last_change"])
     scientific_progress(batches)
+    for item in batches:
+        summary = item["summary"]
+        if len(item["parts"]) > 1 and all(type(summary.get(k)) is int for k in ("done", "total")):
+            hosts = " + ".join(sorted(p["host"] for p in item["parts"]))
+            progress = [f"{hosts} 合计 {summary['done']:,} / {summary['total']:,}"]
+            for key, label in (("running", "运行中"), ("failed", "失败")):
+                if type(summary.get(key)) is int:
+                    progress.append(f"{label} {summary[key]:,}")
+            item["research"]["progress"] = " · ".join(progress)
+    mark_duplicates(batches)
     return by_id
+
+
+def mark_duplicates(batches):
+    groups = defaultdict(list)
+    for item in batches:
+        if not item.get("execution_of") and not item.get("archived") and is_current(item["disposition"]):
+            groups[item["project"], item["title"]].append(item)
+    for siblings in groups.values():
+        if len(siblings) < 2:
+            continue
+        primary = max(siblings, key=lambda b: (b["liveness"] == "live", b["summary"].get("done") or 0,
+                                                b["last_change"], b["created"], b["id"]))
+        for sibling in siblings:
+            if sibling is not primary:
+                sibling["duplicate_of"] = {key: primary[key] for key in ("id", "title", "created")}
 
 
 def counts(batches):
     roots = [item for item in batches if not item.get("execution_of")]
-    ended = {"computed","verified","delivered"}
     def visible(item):
         return item["disposition"]["visibility"] == "visible"
 
     return {
         "root_count":len([item for item in roots if item["disposition"]["visibility"] != "trash"]),
-        "active":sum(visible(item) and not item["disposition"]["resolved"] and
-                     (item["summary"]["status"] not in ended or item["attention"]["open"] or item["active_execution"]) for item in roots),
+        "active":sum(is_current(item["disposition"]) and not item.get("archived") and
+                     (item["summary"]["status"] not in TERMINAL or item["live_execution"] > 0) for item in roots),
         "attention":sum(item["attention"]["open"] for item in roots),
         "pinned":sum(item["review"]["pinned"] and visible(item) for item in roots),
         "complete":sum(item["disposition"]["visibility"] != "trash" and
-                       (item["summary"]["status"] in ended or item["disposition"]["resolved"]
+                       (item["summary"]["status"] in TERMINAL or bool(item.get("archived")) or item["disposition"]["resolved"]
                         or item["disposition"]["visibility"] == "archived") for item in roots),
         "resolved":sum(item["disposition"]["resolved"] and item["disposition"]["visibility"] != "trash"
                        for item in batches),
@@ -273,6 +333,9 @@ def change(conn, item, payload, when, conflict):
     revision = payload.get("revision")
     reason = payload.get("reason", "")
     successor = payload.get("successor", "")
+    cascade = payload.get("cascade_children", False)
+    if type(cascade) is not bool or (cascade and (scope or action not in ("archive", "resolve"))):
+        raise ValueError("仅支持对整个批次归档或结案时一并处置执行回合。")
     if type(revision) is not int or not isinstance(scope,str):
         raise ValueError("无效的处置请求。")
     if not isinstance(reason,str) or len(reason) > 1000 or not isinstance(successor,str):
@@ -313,4 +376,10 @@ def change(conn, item, payload, when, conflict):
                  (item["id"],scope,revision,json.dumps(entry,ensure_ascii=False),when))
     conn.execute("insert into disposition_events values(?,?,?,?,?,?)",
                  (item["id"],scope,revision,action,reason.strip(),when))
+    if cascade:
+        for task in item["research"]["tasks"]:
+            for attempt in task.get("attempts", []):
+                child = attempt["disposition"]
+                if is_current(child) and attempt["liveness"] != "live" and attempt["id"] != successor:
+                    change(conn, attempt, dict(payload, cascade_children=False, revision=child["revision"]), when, conflict)
     return dict(entry,revision=revision,updated=when)

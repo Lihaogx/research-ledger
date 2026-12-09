@@ -100,9 +100,13 @@ def ingest(host, packet):
         if "resources" in packet:
             conn.execute("insert into host_resources values (?,?) on conflict(host) do update set snapshot=excluded.snapshot",
                          (host, encode(packet["resources"])))
+        unregistered = []
         for batch, sample in packet["observations"].items():
             try:
                 observe(conn, batch, host, sample)
+            except ledger.UnregisteredBatch:
+                if len(unregistered) < 50:
+                    unregistered.append(batch)
             except (ValueError, TypeError) as error:
                 errors[batch] = str(error)
         error_summary = "; ".join(f"{batch}: {error}" for batch, error in errors.items())[:2000]
@@ -110,6 +114,9 @@ def ingest(host, packet):
         ages = {(j["cwd"], j["program"], j["pid"]): j.get("started_at")
                 for j in json.loads(old["discoveries"]) if valid_job(j)} if old else {}
         timestamp = now()
+        conn.execute("delete from unregistered_reports where host=?", (host,))
+        conn.executemany("insert into unregistered_reports values (?,?,?)",
+                         ((host, batch, timestamp) for batch in unregistered))
         for job in discoveries:
             key = job["cwd"], job["program"], job["pid"]
             job["started_at"] = job.get("started_at") or ages.get(key) or timestamp

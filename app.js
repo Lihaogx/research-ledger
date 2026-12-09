@@ -3,7 +3,7 @@ const dialog = $("#detail");
 const states = {
   paused:"已暂停",registered:"已登记",submitted:"已提交",running:"运行中",waiting:"等待资源",blocked:"有阻塞",
   failed:"有失败",computed:"计算结束",verified:"已核验",delivered:"已交付",unknown:"待确认",
-  planned:"在计划中",done:"已产出",started:"已启动"
+  planned:"在计划中",done:"已产出",started:"已启动",live:"实时运行中",stalled:"疑似已停"
 };
 const finished = new Set(["computed","verified","delivered"]);
 const number = new Intl.NumberFormat("zh-CN");
@@ -20,11 +20,12 @@ let inputIsKeyboard = false;
 let toastTimer = 0;
 const initial = new URL(location.href);
 let filter = stateOrder.includes(initial.searchParams.get("view")) ? initial.searchParams.get("view") : "active";
+let liveOnly = initial.searchParams.get("live") === "1";
 $("#search").value = initial.searchParams.get("q") || "";
 $("#category").value = initial.searchParams.get("category") || "";
 $("#group").checked = initial.searchParams.has("group");
 const historical = () => ["complete","resolved","trash"].includes(filter);
-const defaultSort = () => historical() ? "recent" : "priority";
+const defaultSort = () => historical() ? "recent" : filter === "active" ? "live" : "priority";
 $("#sort").value = initial.searchParams.get("sort") || defaultSort();
 const resolutionLabels = {fixed:"修复与重试",superseded:"已被替代",confirmed:"核对并结案",dismissed:"无需处理"};
 const actionLabels = {resolve:"标为已解决",reopen:"重新打开",archive:"归档",trash:"移入回收站",restore:"恢复"};
@@ -90,7 +91,7 @@ function button(label, action, classes = "button") {
 function urlFilters() {
   const url = new URL(location.href);
   const filters = {view:filter === "active" ? "" : filter, project:$("#project").value,
-                   host:$("#host").value, q:appliedSearch.trim(),
+                   host:$("#host").value, q:appliedSearch.trim(), live:filter === "active" && liveOnly ? "1" : "",
                    sort:$("#sort").value === defaultSort() ? "" : $("#sort").value,
                    category:$("#category").value, group:$("#group").checked ? "project" : ""};
   for (const [key,value] of Object.entries(filters)) {
@@ -267,10 +268,22 @@ function recordState(item) {
   const d = item.disposition;
   if (d.visibility === "trash") return "在回收站";
   if (d.resolved) return "已解决";
-  if (d.visibility === "archived") return "已归档";
+  if (d.visibility === "archived" || item.archived) return "已归档";
+  if (["live","stalled"].includes(item.liveness)) return states[item.liveness];
   if (item.summary.status === "running" && item.summary.running === 0 && item.summary.waiting > 0)
     return "等待调度或依赖";
   return states[item.summary.status] || "待核对";
+}
+function stateBadge(item) {
+  const label = recordState(item);
+  if (label === states[item.liveness]) return pill(item.liveness);
+  return label === states[item.summary.status] ? pill(item.summary.status) : node("strong","closure-label",label);
+}
+function heartbeatLabel(minutes) {
+  if (!Number.isFinite(minutes)) return "";
+  const age = minutes >= 1440 ? Math.floor(minutes / 1440) + " 天" :
+    minutes >= 60 ? Math.floor(minutes / 60) + " 小时" : minutes + " 分钟";
+  return age + "前最后心跳";
 }
 function shownByView(item, category) {
   const d = item.disposition;
@@ -278,11 +291,11 @@ function shownByView(item, category) {
   if (d.visibility === "trash") return false;
   if (filter === "resolved") return d.resolved;
   if (item.execution_of && category !== "attempt" && !Object.hasOwn(resolutionLabels,category)) return false;
-  if (filter === "complete") return finished.has(item.summary.status) || d.resolved || d.visibility === "archived";
+  if (filter === "complete") return finished.has(item.summary.status) || d.resolved || item.archived || d.visibility === "archived";
   if (d.visibility === "archived" && filter !== "all") return false;
   if (filter === "attention") return item.attention.open;
   if (filter === "pinned") return item.review.pinned;
-  if (filter === "active") return !d.resolved && (!finished.has(item.summary.status) || item.attention.open || item.active_execution > 0);
+  if (filter === "active") return !d.resolved && !item.archived && (!finished.has(item.summary.status) || item.live_execution > 0);
   return true;
 }
 function selectRows() {
@@ -304,7 +317,23 @@ function selectRows() {
       ...item.parts.flatMap(part => [part.detail,...(part.signals || [])])]
       .join(" ").toLocaleLowerCase().includes(search);
   });
+  $("#live-filter").hidden = filter !== "active";
+  if (filter === "active") {
+    const live = selection.filter(item => item.liveness === "live");
+    $("#only-live").textContent = "仅看实时在跑 (" + live.length + ")";
+    $("#only-live").setAttribute("aria-pressed",String(liveOnly));
+    $("#all-active").setAttribute("aria-pressed",String(!liveOnly));
+    if (liveOnly) return sortSelection(live);
+  }
+  return sortSelection(selection);
+}
+function sortSelection(selection) {
   const sort = $("#sort").value;
+  if (sort === "live") {
+    const rank = {live:0,waiting:1,stalled:2,ended:3};
+    selection.sort((a,b) => (rank[a.liveness] ?? 1) - (rank[b.liveness] ?? 1) ||
+      b.last_change.localeCompare(a.last_change));
+  }
   if (sort === "title") selection.sort((a,b) => a.title.localeCompare(b.title,"zh-CN",{numeric:true}));
   if (sort === "recent" || sort === "oldest") selection.sort((a,b) =>
     (sort === "recent" ? b.history_time.localeCompare(a.history_time) : a.history_time.localeCompare(b.history_time))
@@ -326,14 +355,39 @@ function internalBatchLink(id, label, className = "") {
   });
   return link;
 }
+function rowActions(item) {
+  const bar = node("div","row-actions");
+  function add(label, payload) {
+    bar.append(button(label,async event => {
+      event.stopPropagation();
+      for (const control of bar.children) control.disabled = true;
+      try {
+        await postDisposition({id:item.id, revision:item.disposition.revision, cascade_children:true, ...payload});
+        toast("已保存，可在历史结果中恢复");
+      } catch (failure) {
+        toast(failure.message);
+      } finally {
+        await load();
+        for (const control of bar.children) control.disabled = false;
+      }
+    },"row-action"));
+  }
+  add("归档",{action:"archive"});
+  if (!item.disposition.resolved && (item.liveness === "stalled" || ["registered","blocked"].includes(item.summary.status)))
+    add("已停",{action:"resolve",resolution_type:"confirmed",reason:"确认已停止运行，移出进行中"});
+  if (item.duplicate_of)
+    add("归档旧项",{action:"resolve",resolution_type:"superseded",successor:item.duplicate_of.id,reason:"已被更新同名批次替代"});
+  return bar;
+}
 function drawRows() {
   if (!report) return;
   for (const tab of document.querySelectorAll("[data-filter]"))
     tab.setAttribute("aria-pressed",String(tab.dataset.filter === filter));
   rows = selectRows();
   const grouped = $("#group").checked;
-  const groups = grouped ? Map.groupBy(rows,item => item.project) : new Map([["",rows]]);
-  rows = [...groups.values()].flat();
+  const bands = grouped && $("#sort").value === "live" ? Map.groupBy(rows,item => item.liveness).values() : [rows];
+  const groups = grouped ? [...bands].flatMap(band => [...Map.groupBy(band,item => item.project)]) : [["",rows]];
+  rows = groups.flatMap(([,entries]) => entries);
   $("#batch-caption").textContent = rows.length + " 条" + (filter === "resolved" ? "已解决记录" :
     filter === "trash" ? "回收站记录" : filter === "complete" ? "历史记录" : "记录");
   const currentFocus = document.activeElement;
@@ -374,21 +428,27 @@ function drawRows() {
       const tag = item.execution_of ? " · 执行回合" : "";
       title.append(link,node("span","row-meta",item.project + tag + (item.review.pinned ? " · 已关注" : "")));
       if (!item.execution_of) title.append(node("span","question",item.research.question));
+      if (item.duplicate_of) title.append(node("span","duplicate-badge","已有更新同名批次"));
+      if (item.disposition.visibility === "visible" && !item.archived) title.append(rowActions(item));
       const indicator = row.insertCell();
       indicator.className = "state-col";
-      const state = recordState(item);
-      indicator.append(state === states[item.summary.status] ? pill(item.summary.status) : node("strong","closure-label",state));
-      indicator.append(node("p","row-context",item.disposition.reason || item.research.progress));
+      indicator.append(stateBadge(item));
+      if (item.liveness === "stalled") indicator.append(node("span","row-meta",heartbeatLabel(item.heartbeat_age_minutes)));
+      if (item.liveness === "live" && !["running","submitted"].includes(item.summary.status))
+        indicator.append(node("span","row-meta",states[item.summary.status]));
+      const progressText = item.liveness === "stalled" && item.research.progress
+        ? "末次回报 · " + item.research.progress : item.research.progress;
+      indicator.append(node("p","row-context",item.disposition.reason || progressText));
       if (item.disposition.resolved && item.disposition.resolution_type)
         indicator.append(node("p","next-line",resolutionLabels[item.disposition.resolution_type]));
-      if (item.active_execution && finished.has(item.summary.status))
-        indicator.append(node("p","reason",item.active_execution + " 个执行回合仍在推进"));
+      if (item.live_execution && finished.has(item.summary.status))
+        indicator.append(node("p","row-meta",item.live_execution + " 个执行回合实时运行中"));
       const next = item.review.next_action || item.research.next;
       if (next && !item.disposition.resolved && item.disposition.visibility === "visible" &&
           (!finished.has(item.summary.status) || item.attention.open))
         indicator.append(node("p","next-line","下一步 · " + next));
       if (item.attention.open && !item.attention.reasons[0].code.startsWith("research:") &&
-          !["failed","blocked"].includes(item.attention.reasons[0].code)) {
+          !["failed","blocked","stalled"].includes(item.attention.reasons[0].code)) {
         const reason = item.attention.reasons[0];
         const brief = {feedback:"等待执行回报",quiet:"长时间无变化，待核对",source:"采集异常",unknown:"状态待核对"};
         indicator.append(node("p","reason",brief[reason.code] || reason.label));
@@ -439,6 +499,7 @@ function drawRail() {
   $("#source-caption").textContent = report.sources.length + " 台自动上报";
   const sources = $("#sources");
   const opened = openDetails(sources,".source-problem");
+  const openedReports = openDetails(sources,".unregistered-reports");
   sources.replaceChildren();
   for (const source of report.sources) {
     const row = node("div","source-row");
@@ -451,6 +512,14 @@ function drawRail() {
       problem.open = opened.has(source.host);
       problem.append(node("summary","","查看原因"),node("p","muted",source.error || "最近收到数据 " + date(source.checked)));
       row.append(problem);
+    }
+    if (source.unregistered?.length) {
+      const files = node("details","unregistered-reports muted");
+      files.dataset.key = source.host;
+      files.open = openedReports.has(source.host);
+      files.append(node("summary","","未登记的报告文件 (" + source.unregistered.length + ")"),
+        node("p","mono",source.unregistered.join("、")));
+      row.append(files);
     }
     sources.append(row);
   }
@@ -478,6 +547,11 @@ async function readResponse(response, fallback) {
 async function fetchReport(batch) {
   const result = await fetch("/api/report" + (batch ? "?batch=" + encodeURIComponent(batch) : ""));
   return readResponse(result,"无法读取台账，请稍后重试。");
+}
+async function postDisposition(payload) {
+  const response = await fetch("/api/disposition",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(payload)});
+  return readResponse(response,"无法保存处置，请稍后重试。");
 }
 async function load() {
   if (loading) { pendingReload = true; return; }
@@ -692,10 +766,8 @@ function dispositionControl(item, scope, record, label) {
       submit.disabled = true;
       error.textContent = "";
       try {
-        const response = await fetch("/api/disposition",{method:"POST",headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({id:item.id,scope,action,revision:record.revision,
-                               reason:reason?.value || "",successor:successor?.value.trim() || "",resolution_type:resolution?.value})});
-        await readResponse(response,"无法保存处置，请稍后重试。");
+        await postDisposition({id:item.id,scope,action,revision:record.revision,
+          reason:reason?.value || "",successor:successor?.value.trim() || "",resolution_type:resolution?.value});
         load();
         if (dialog.open && selectedId === item.id) {
           const position = dialog.scrollTop;
@@ -751,9 +823,11 @@ function researchDetails(item) {
       runs.append(node("summary","",task.attempts.length + " 条执行回合"));
       for (const attempt of task.attempts) {
         const line = node("div","attempt-row");
-        line.append(internalBatchLink(attempt.id,research.scientific_groups ? (attempt.stage || attempt.title) : attempt.title),node("span","muted",attempt.disposition.resolved ?
-          "已处置 · 原状态 " + (states[attempt.status] || attempt.status) :
-          (states[attempt.status] || attempt.status) + " · " + attempt.host.join(" / ")));
+        const label = recordState({summary:attempt, disposition:attempt.disposition, liveness:attempt.liveness});
+        const description = attempt.disposition.resolved ? "已处置 · 原状态 " + states[attempt.status] :
+          label + " · " + attempt.host.join(" / ");
+        line.append(internalBatchLink(attempt.id,research.scientific_groups ? (attempt.stage || attempt.title) : attempt.title),
+          node("span","muted",description));
         if (attempt.result) line.append(node("p","",attempt.result));
         runs.append(line);
       }
@@ -774,7 +848,7 @@ function drawDetail(item) {
   content.replaceChildren(heading,node("p","lede",item.purpose),alert);
   paintReasons(item);
   const meta = node("div","detail-meta");
-  meta.append(pill(item.summary.status),node("span","mono",item.hosts.join(" / ")),
+  meta.append(stateBadge(item),node("span","mono",item.hosts.join(" / ")),
     node("span","mono","近 1 小时 " + delta(item.velocity.hour)),
     node("span","mono","近 24 小时 " + delta(item.velocity.day)));
   content.append(meta,researchDetails(item));
@@ -793,6 +867,7 @@ function drawDetail(item) {
     const counts = [["running","运行中"],["waiting","待调度"],["failed","失败"]]
       .filter(([key]) => Number.isInteger(part[key])).map(([key,label]) => label + " " + number.format(part[key]));
     if (counts.length) block.append(node("p","mono",counts.join(" · ")));
+    if (part.progress_summary) block.append(node("p","",part.progress_summary));
     if (part.detail) block.append(node("p","",part.detail));
     if (part.signals?.length) {
       const ul = node("ul","signals");
@@ -880,6 +955,8 @@ $("#actions-shortcut").addEventListener("click",() => {
 $("#share").addEventListener("click",() => { if (selectedId) copy(batchLink(selectedId),"批次链接已复制"); });
 $("#refresh").addEventListener("click",load);
 const applyFilter = () => { drawRows(); updateServerFilter(); urlFilters(); };
+$("#only-live").addEventListener("click",() => { liveOnly = true; applyFilter(); });
+$("#all-active").addEventListener("click",() => { liveOnly = false; applyFilter(); });
 const searchBox = $("#search");
 let appliedSearch = searchBox.value;
 let composing = false;

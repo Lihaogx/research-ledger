@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 TERMINAL = {"computed", "verified", "delivered"}
+EXECUTING = {"running", "submitted"}
 EMPTY_REVIEW = {"revision": 0, "pinned": False, "next_action": "", "note": "", "acknowledged": ""}
 
 
@@ -43,9 +44,18 @@ def review_document(row):
 
 def assess(item, sources, now):
     status = item["summary"]["status"]
-    if item.get("summary_source") == "children" or item.get("archived") or status in TERMINAL:
-        return []
     reasons = []
+    if item["liveness"] == "stalled":
+        hosts = {p["host"] for p in item["parts"] if p["stale_running"]}
+        for task in item["research"]["tasks"]:
+            if task["disposition"]["resolved"] or task["disposition"]["visibility"] != "visible":
+                continue
+            for attempt in task.get("attempts", []):
+                if attempt["liveness"] == "stalled":
+                    hosts.update(attempt["host"])
+        reasons.append(dict(code="stalled", level=2, label="疑似已停（长时间无心跳）", hosts=sorted(hosts)))
+    if item.get("summary_source") == "children" or item.get("archived") or status in TERMINAL:
+        return reasons
     parts = {part["host"]: part for part in item["parts"]}
     failures = sorted(host for host, part in parts.items() if part.get("status") == "failed")
     blocked = sorted(host for host, part in parts.items() if part.get("status") == "blocked")
@@ -74,7 +84,7 @@ def assess(item, sources, now):
         wait = 180
     last_age = age(now, item["last_change"])
     quiet = [host for host, part in parts.items()
-             if part.get("status") == "running" and host in sources and not part["collection_issue"]]
+             if part.get("status") == "running" and not part["stale_running"] and host in sources and not part["collection_issue"]]
     if status == "running" and last_age is not None and last_age >= wait:
         add("quiet", 1, "采集在线，长时间无可见进展", sorted(quiet))
     return reasons
@@ -111,10 +121,6 @@ def enrich(conn, batches, sources, now):
         """, (cutoff,))
         baselines[name] = {(row["batch"], row["source"]): json.loads(row["summary"]) for row in rows}
     annotations = {row["batch"]:review_document(row) for row in conn.execute("select * from batch_reviews")}
-    for source in sources.values():
-        minutes = age(now, source["checked"])
-        source["freshness"] = "error" if source["error"] else "stale" if minutes is None or minutes >= 5 else "live"
-        source["age_minutes"] = minutes
     for item in batches:
         item["review"] = annotations.get(item["id"], EMPTY_REVIEW.copy())
         reasons = assess(item, sources, now)
@@ -125,13 +131,9 @@ def enrich(conn, batches, sources, now):
         item["velocity"] = {name:progress_change(values, item) for name, values in baselines.items()}
 
     unhealthy = sum(source["freshness"] != "live" for source in sources.values())
-    order = {"failed":0, "blocked":1, "unknown":2, "running":3, "submitted":4,
-             "waiting":5, "registered":6}
-    batches.sort(key=lambda item: (
-        0 if item["attention"]["open"] else 1,
-        -max((r["level"] for r in item["attention"]["reasons"]), default=0) if item["attention"]["open"] else 0,
-        not item["review"]["pinned"],
-        order.get(item["summary"]["status"],7), item["project"], item["id"]))
+    rank = {"live":0, "waiting":1, "stalled":2, "ended":3}
+    batches.sort(key=lambda item: item["last_change"], reverse=True)
+    batches.sort(key=lambda item: rank[item["liveness"]])
     names = {item["id"]: item["title"] for item in batches}
     events = []
     for event in conn.execute(
