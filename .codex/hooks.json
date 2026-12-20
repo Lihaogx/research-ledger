@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -ISB \"$(git rev-parse --show-toplevel)/.codex/verify.py\"",
+            "timeout": 30,
+            "statusMessage": "Record working tree before edits"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -ISB \"$(git rev-parse --show-toplevel)/.codex/verify.py\"",
+            "timeout": 240,
+            "statusMessage": "Run offline tests and acceptance checks"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "verify-changes": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/on-stop.sh",
+        "timeout": 150
+      }
+    ]
+  }
+}
