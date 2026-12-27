@@ -58,13 +58,23 @@ fi
 if [[ $mode == all || $sync_skill == 1 ]]; then
   echo "Mac CLI <- client.py (Codex + Antigravity skills, if installed)"
   if ((!dry)); then
+    staging=
+    cleanup_staging() {
+      if [[ -n $staging ]]; then unlink "$staging" || true; fi
+    }
+    trap cleanup_staging EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     for skill in "${skills[@]}"; do
       if [[ -f $skill ]] && ! cmp -s client.py "$skill"; then
         staging=$(mktemp "${skill}.XXXXXXXX")
         install -m 700 client.py "$staging"
         mv -f "$staging" "$skill"
+        staging=
       fi
     done
+    trap - EXIT HUP INT TERM
   fi
 fi
 if [[ $mode != --collectors-only ]]; then

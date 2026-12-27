@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 HOME = Path.home()
-CONGRESS = HOME / "congress-cognition-118/runs/lora1-v22-20261129/formal"
+CONGRESS = Path("/data/lh/Nomos/runs/lora1-v22-20261129/formal")
 RETURN = HOME / "Topo_Graph_JEPA/experiment/runs/token-ten-seed/20261110/fleet"
 
 SPATIAL = HOME / "autoresearch/he-xuefeng-spatial"

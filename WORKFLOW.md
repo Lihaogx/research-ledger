@@ -49,3 +49,21 @@ python3 client.py observe project-batch-date 59 snapshot.json
 ~~~
 
 使用 report 核对完成状态。测试解锁、结果核验和交付分别按项目规定取证。
+
+## 本地回执与历史保留
+
+归档前先确认所有启动端都使用能查询归档索引的新版客户端。旧版启动器只检查散落的回执文件。请在保存回执的执行主机上运行，`--host` 填本机在台账中的 ID。命令通过现有的 209 报告接口核对状态，省略批次 ID 时检查本机登记的全部批次。
+
+~~~sh
+python3 client.py archive-receipts project-batch-date --host 59 --dry-run
+python3 client.py archive-receipts project-batch-date --host 59 --older-than-days 30 --apply
+python3 client.py archived-receipt project-batch-date initial
+~~~
+
+默认仅预览。只有指定 `--apply` 才会归档。默认要求整批回执和报告都已超过 30 天，各主机均已结束，本机终态已采集，启动锁空闲。失败或暂停的批次还需已解决、被替代或已归档。缺少结束回执、存在待运行任务、多个后台提交无法区分或进程仍在时保留原文件。输出数字为符合条件的回执数。
+
+归档库 `~/.local/state/research-ledger/receipts_archive.sqlite3` 保存原始回执及本次归档时的批次报告。查询结果中的报告反映整批最后的状态。请随主机状态一起备份并保留该库，启动器依赖其中的批次和尝试 ID 防止重复执行。归档仅清理已核对的本机文件，不修改中央台账和实验产物。
+
+中央台账的 `python3 ledger.py prune-history` 会直接精简历史。默认保留最近 30 天、每批最新 200 条、各来源首尾记录及阶段、状态、总量或失败数变化前后的记录。可用 `--keep-days` 和 `--keep-per-batch` 设置正整数。当前观测及其心跳单独保存。
+
+采集器安装脚本默认保留 3 个版本，`--keep-releases` 至少为 1。当前版本、刚安装的版本、持有目录锁的版本及无法识别的目录受到保护。旧版采集器没有目录锁，首次升级请避开旧版采集时段。

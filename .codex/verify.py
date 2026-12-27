@@ -51,9 +51,13 @@ def state_file(event):
 
 
 def save(path, state):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-        json.dump(state, f, sort_keys=True)
-    os.replace(f.name, path)
+    f = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    try:
+        with f:
+            json.dump(state, f, sort_keys=True)
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 def run_checks():

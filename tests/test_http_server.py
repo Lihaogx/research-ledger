@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import gzip
 from http.client import HTTPConnection
 import json
@@ -29,7 +30,7 @@ class HTTPTests(LocalLedger):
         super().setUp()
         self.register()
         self.observe(status="failed")
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("insert into sources values (?,?,null,'[]')", ("59", ledger.now()))
         (self.root / "index.html").write_bytes((REPO / "index.html").read_bytes())
         cache = ledger.ReportCache()
@@ -201,7 +202,7 @@ class HTTPTests(LocalLedger):
         payload = dict(id="study", revision=0, action="archive", cascade_children=True)
         for invalid in (dict(scope="task"), dict(cascade_children="yes"), dict(action="trash")):
             self.assertError(self.post("disposition", dict(payload, **invalid)), 400)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("""create trigger reject_child before insert on disposition_events
                             when new.batch='child' begin select raise(abort, 'test failure'); end""")
         self.assertError(self.post("disposition", payload), 500)
@@ -241,7 +242,7 @@ class HTTPTests(LocalLedger):
                 signature="failed:59", pinned=False, next_action="", note=""))
             try:
                 self.assertTrue(entered.wait(3))
-                with sqlite3.connect(self.db,timeout=0.3) as writer:
+                with closing(sqlite3.connect(self.db,timeout=0.3)) as writer, writer:
                     writer.execute("begin immediate")
                     writer.execute("update batches set created=? where id='study'", ("2020-01-01",))
             finally:

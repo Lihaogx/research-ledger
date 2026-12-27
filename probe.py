@@ -2,6 +2,7 @@
 """Read only configured experiment sources and local ledger reports."""
 from collections import Counter
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,12 @@ import re
 import subprocess
 import sys
 import time
+
+# Python resolves the script symlink for sys.path[0]. Pin that release through
+# the last lazy import, even if the installer switches .collector-current.
+if __name__ == "__main__" and Path(sys.path[0]).parent.name == ".collector-releases":
+    release_fd = os.open(sys.path[0], os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(release_fd, fcntl.LOCK_SH)
 
 import inventory_probe as inventory
 
@@ -227,7 +234,7 @@ def discover(roots, known):
             proc = (item / "stat").read_text().rsplit(")", 1)[1].split()
             if proc[0] == "Z":
                 continue
-            if cwd == str(HOME / "congress-cognition-118"):
+            if cwd == str(Path("/data/lh/Nomos")):
                 if program == "launch_post_bridge.sh":
                     continue
                 if program == "__main__.py" or "-m" in args:
@@ -302,7 +309,7 @@ def main(host):
     roots, known = discovery_paths.get(host, ([], []))
     if host == "209":
         known = [*known, inventory.CONGRESS.parent]
-        roots = [*roots, HOME / "congress-cognition-118"]
+        roots = [*roots, Path("/data/lh/Nomos")]
     if host == "247":
         known = [*known, inventory.RETURN]
     from host_resources import sample

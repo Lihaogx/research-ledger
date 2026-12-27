@@ -103,6 +103,25 @@ class LedgerTests(LocalLedger):
         self.assertEqual(done, [0,4,5,10,11,12])
         self.assertNotEqual(self.cli("ledger.py", "prune-history", "--keep-days", "-1").returncode, 0)
 
+    def test_default_prune_keeps_terminal_heartbeat_and_rejects_late_retry(self):
+        self.register()
+        with closing(ledger.database()) as conn, conn:
+            conn.execute("begin immediate")
+            for i in range(205):
+                at = (datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=i)).isoformat()
+                with patch.object(ledger, "now", return_value=at):
+                    ledger.observe(conn, "study", "59", dict(status="running", observed_at=at, done=i))
+        self.observe(status="computed", observed_at="2020-01-02T00:00:00Z", attempt="retry")
+        self.observe(status="computed", observed_at="2020-01-02T00:01:00Z", attempt="retry")
+        before = self.query("select * from observations")
+        result = self.cli("ledger.py", "prune-history")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["removed"], 5)
+        self.observe(status="running", observed_at="2020-01-01T23:59:59Z", attempt="first")
+        self.assertEqual(self.query("select * from observations"), before)
+        part = self.report("study")["batches"][0]["parts"][0]
+        self.assertEqual((part["status"], part["observed_at"]), ("computed", "2020-01-02T00:01:00Z"))
+
     def test_bulk_report_count_independent_of_detail(self):
         for i in range(12):
             self.register(str(i))
