@@ -136,7 +136,7 @@ test("redrawing server and source cards preserves the expanded details and host 
   assert.equal(get("#sources").querySelector(".source-problem").open,true);
   assert.equal(get("#sources").querySelector(".unregistered-reports").open,true);
   const card = get("#server-cards").querySelector(".server-card");
-  assert.deepEqual(Array.from(card.querySelectorAll(".warning-pill"), el => el.textContent),
+  assert.deepEqual(card.querySelector(".resource-warnings").textContent.split(" · "),
     ["高温 GPU","高内存","高 CPU 负载"]);
   assert.match(get("#resource-summary").textContent,/空闲 0\/1 张 · ≥16 GiB 可用 1 张/);
   assert.equal(run("document.title"),"(2) 实验台账");
@@ -146,6 +146,24 @@ test("redrawing server and source cards preserves the expanded details and host 
   assert.equal(header.attributes["aria-pressed"],"true");
   header.handlers.click();
   assert.equal(get("#host").value,"");
+});
+
+test("resource meters distinguish missing samples from zero and clear stale capacity", () => {
+  const {run,get} = browser();
+  run(`report = {generated_at:"2026-01-01T00:00:00Z", sources:[
+    {host:"59", freshness:"live", resources:{observed_at:"2026-01-01T00:00:00Z",
+      gpus:[{index:0, percent:null, used_mib:null, total_mib:24000, processes:[]}]}}]};
+    drawServers();`);
+  const matrix = get("#server-cards");
+  assert.deepEqual(matrix.querySelectorAll(".unavailable").map(el => el.textContent),["—","—"]);
+  assert.match(get("#resource-summary").textContent,/剩余显存 —/);
+  assert.equal(run('meter("GPU",0).value'),0);
+  matrix.querySelector(".host-toggle").handlers.click();
+  run("drawServers()");
+  assert.equal(matrix.querySelector(".resource-detail").hidden,false);
+  run("report.sources = []; drawServers()");
+  assert.equal(matrix.children.length,0);
+  assert.equal(get("#resource-summary").textContent,"暂无实时 GPU 数据");
 });
 
 function batch(id, liveness, status, extra = {}) {

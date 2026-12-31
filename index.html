@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f6f4ed">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#FCFCFD">
   <meta name="page-type" content="software">
   <meta name="site-kind" content="software">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23354f42'/%3E%3Cpath d='M7 24v-8m9 8V7m9 17V12' stroke='%23fff' stroke-width='4'/%3E%3C/svg%3E">
@@ -16,35 +17,44 @@
     <div class="shell top-inner">
       <a class="skip-link" href="#main">跳到实验台账</a>
       <a href="/" class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>实验台账</a>
+      <span id="scope-line"></span>
       <div class="top-actions">
         <a class="source-link" href="#sources-title"><span id="connection-dot" class="dot"></span><span id="connection">连接中</span></a>
-        <button class="button refresh" id="refresh" type="button">刷新</button>
+        <button class="button theme-toggle" type="button">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path class="system" d="M4 4h16v12H4zM12 16v4m-4 0h8"/>
+            <path class="light" d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/>
+            <path class="dark" d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/>
+          </svg><span>跟随系统</span>
+        </button>
+        <button class="button refresh" id="refresh" type="button" aria-label="刷新">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6m12-4a9 9 0 0 0-17-3m-1 7a9 9 0 0 0 17 3"/></svg><span>刷新</span>
+        </button>
       </div>
     </div>
   </header>
   <main class="shell" id="main">
     <section class="intro" aria-labelledby="page-title">
-      <div class="headline">
-        <h1 id="page-title">科研进展</h1>
-        <p id="scope-line"></p>
-      </div>
+      <h1 id="page-title" class="sr-only">科研进展</h1>
       <div id="headline-stats" class="headline-stats" aria-label="批次概况"></div>
+      <span id="resource-summary"></span>
     </section>
     <div id="notice" class="notice" role="status" hidden></div>
     <section class="server-section" aria-labelledby="servers-title">
-      <div class="section-head"><div><h2 id="servers-title">服务器资源</h2><p>整机用量 · 每分钟采集 · 内存按可用内存计算</p></div><span id="resource-summary"></span></div>
+      <div class="section-head"><h2 id="servers-title" title="每分钟采集整机用量，内存按可用内存计算">服务器资源</h2><span id="updated"></span></div>
       <div id="server-cards" class="server-cards"></div>
     </section>
     <div class="workspace">
       <section class="main-column" aria-labelledby="batch-title">
         <div class="section-head">
           <div><h2 id="batch-title">实验批次</h2><p id="batch-caption"></p></div>
+          <label class="check"><input id="group" type="checkbox">按项目分组</label>
           <div class="export-wrap">
             <details id="export-menu" class="export">
               <summary class="button">导出</summary>
               <div class="menu">
-                <button id="csv" type="button">导出筛选结果 CSV</button>
-                <button id="json" type="button">导出筛选结果 JSON</button>
+                <button id="csv" type="button">筛选结果 CSV</button>
+                <button id="json" type="button">筛选结果 JSON</button>
               </div>
             </details>
           </div>
@@ -63,7 +73,7 @@
             <div class="table-controls">
               <label><span class="sr-only">按项目筛选</span><select id="project"><option value="">所有项目</option></select></label>
               <label><span class="sr-only">按机器筛选</span><select id="host"><option value="">所有机器</option></select></label>
-              <label class="search"><span aria-hidden="true" class="search-icon"></span><input id="search" type="search" aria-label="搜索批次" placeholder="搜索批次"><kbd>/</kbd></label>
+              <label class="search"><span aria-hidden="true" class="search-icon"></span><input id="search" type="search" aria-keyshortcuts="/" aria-label="搜索批次" placeholder="搜索批次"><kbd>/</kbd></label>
             </div>
           </div>
           <div class="history-controls">
@@ -91,7 +101,6 @@
               <option value="confirmed">核对并结案</option>
               <option value="dismissed">无需处理</option>
             </select></label>
-            <label class="check"><input id="group" type="checkbox">按项目分组</label>
           </div>
           <div id="results">
             <p class="empty">正在读取实验台账…</p>
@@ -114,9 +123,8 @@
         </section>
       </aside>
     </div>
-    <footer id="updated"></footer>
   </main>
-  <dialog id="detail" aria-label="批次详情">
+  <dialog id="detail" class="yg-glass" aria-label="批次详情">
     <header class="drawer-head">
       <span id="detail-id"></span>
       <div><button id="actions-shortcut" class="button" type="button">处置</button><button id="share" class="button" type="button">复制链接</button><form method="dialog"><button class="button close" aria-label="关闭批次详情" type="submit">×</button></form></div>

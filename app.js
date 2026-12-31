@@ -1,5 +1,35 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const dialog = $("#detail");
+function setupTheme() {
+  const key = "research-ledger-theme";
+  const labels = {system:"跟随系统",light:"白瓷日间",dark:"Oxide 暗黑"};
+  const modes = Object.keys(labels);
+  const system = window.matchMedia("(prefers-color-scheme: dark)");
+  const toggle = $(".theme-toggle");
+  let mode = "system";
+  try {
+    const saved = localStorage.getItem(key);
+    if (modes.includes(saved)) mode = saved;
+  } catch { /* Storage may be disabled. */ }
+  const nextMode = () => modes[(modes.indexOf(mode)+1) % modes.length];
+  function render() {
+    const dark = mode === "system" ? system.matches : mode === "dark";
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    $('meta[name="theme-color"]').content = dark ? "#0D1011" : "#FCFCFD";
+    toggle.dataset.mode = mode;
+    $("span",toggle).textContent = labels[mode];
+    toggle.title = "切换至" + labels[nextMode()];
+  }
+  toggle.addEventListener("click",() => {
+    mode = nextMode();
+    render();
+    try { localStorage.setItem(key,mode); } catch { /* Keep the in-memory selection. */ }
+  });
+  system.addEventListener("change",render);
+  render();
+}
+if (window.matchMedia) setupTheme();
+
 const states = {
   paused:"已暂停",registered:"已登记",submitted:"已提交",running:"运行中",waiting:"等待资源",blocked:"有阻塞",
   failed:"有失败",computed:"计算结束",verified:"已核验",delivered:"已交付",unknown:"待确认",
@@ -121,8 +151,8 @@ function batchHosts(item) {
   return [...new Set([...item.hosts, ...(item.status_hosts || [])])];
 }
 function gpuCapacity(gpu) {
-  const free = Number.isFinite(gpu.total_mib) && Number.isFinite(gpu.used_mib)
-    ? Math.max(0, gpu.total_mib - gpu.used_mib) : 0;
+  const free = Number.isFinite(gpu.total_mib) && gpu.total_mib > 0 && Number.isFinite(gpu.used_mib)
+    ? Math.max(0, gpu.total_mib - gpu.used_mib) : null;
   const idle = gpu.processes?.length === 0 && Number.isFinite(gpu.percent) && gpu.percent < 5;
   return {free, idle, usable:free >= 16384};
 }
@@ -136,28 +166,83 @@ function updateServerFilter() {
     $(".host-filter",card).setAttribute("aria-pressed",String(active));
   }
 }
+const percent = value => Number.isFinite(value) ? value.toFixed(1) + "%" : "—";
+const gib = mib => Number.isFinite(mib) ? (mib / 1024).toFixed(1) + " GiB" : "—";
+const memorySize = bytes => Number.isFinite(bytes) ? gib(bytes / 1048576) : "—";
+
+function meter(label, value) {
+  if (!Number.isFinite(value)) return node("span","unavailable","—");
+  const bar = node("progress");
+  bar.max = 100;
+  bar.value = Math.max(0,Math.min(100,value));
+  bar.setAttribute("aria-label",label);
+  return bar;
+}
+function capacity(gpus) {
+  let idle = 0, usable = 0, free = 0;
+  for (const gpu of gpus) {
+    const sample = gpuCapacity(gpu);
+    if (!Array.isArray(gpu.processes) || !Number.isFinite(gpu.percent)) idle = null;
+    else if (idle !== null && sample.idle) idle++;
+    if (sample.free === null) free = usable = null;
+    else if (free !== null) {
+      free += sample.free;
+      if (sample.usable) usable++;
+    }
+  }
+  return {label:capacityLabel(idle ?? "—",gpus.length,usable ?? "—"),free};
+}
+function owners(processes) {
+  return [...new Set(processes.map(p => p.user || "归属未知"))].join("、");
+}
+function gpuRow(host, gpu, opened) {
+  const block = node("div","gpu-resource");
+  const name = "GPU " + (gpu.index ?? "—");
+  const memory = node("div","gpu-memory");
+  const ratio = Number.isFinite(gpu.used_mib) && gpu.total_mib > 0 ? 100*gpu.used_mib/gpu.total_mib : null;
+  memory.append(meter(name + " 显存占用",ratio),node("span","",gib(gpu.used_mib)+" / "+gib(gpu.total_mib)));
+  const device = node("strong","",name);
+  device.title = gpu.name || "—";
+  block.append(device,memory,node("span","",percent(gpu.percent)),
+    node("span",gpu.temperature >= 80 ? "resource-stale" : "",Number.isFinite(gpu.temperature) ? gpu.temperature+" °C" : "—"));
+  if (!Array.isArray(gpu.processes)) block.append(node("span","muted","—"));
+  else if (!gpu.processes.length) {
+    const empty = node("span","muted","无计算进程");
+    empty.title = "可能仍有图形或驱动占用";
+    block.append(empty);
+  } else {
+    const details = node("details","gpu-processes");
+    details.dataset.key = host + ":" + gpu.index;
+    details.open = opened.has(details.dataset.key);
+    details.append(node("summary","",owners(gpu.processes)+" · "+gpu.processes.length+" 个进程"));
+    for (const process of gpu.processes) {
+      const entry = node("div","gpu-process");
+      const line = node("div","resource-line");
+      line.append(node("strong","",process.user || "归属未知"),node("span","",Number.isFinite(process.used_mib) ? (process.used_mib/1024).toFixed(2)+" GiB" : "—"));
+      entry.append(line,node("p","muted","PID "+process.pid+" · "+process.program));
+      if (process.owner_status) entry.append(node("p","muted",process.owner_status));
+      details.append(entry);
+    }
+    block.append(details);
+  }
+  return block;
+}
 function drawServers() {
   const container = $("#server-cards");
   const opened = openDetails(container,".gpu-processes");
+  const expanded = new Set([...container.querySelectorAll(".expanded")].map(card => card.dataset.host));
   container.replaceChildren();
-  let gpuCount = 0, freeMiB = 0, idleCount = 0, usableCount = 0;
-  const percent = value => Number.isFinite(value) ? value.toFixed(1) + "%" : "—";
-  const gib = value => Number.isFinite(value) ? (value / 1073741824).toFixed(1) : "—";
-  function meter(parent, label, value, text) {
-    const row = node("div", "resource-line");
-    row.append(node("span", "", label), node("strong", "", text));
-    const bar = document.createElement("progress");
-    bar.max = 100;
-    bar.value = Number.isFinite(value) ? Math.max(0,Math.min(100,value)) : 0;
-    bar.setAttribute("aria-label",label + " " + text);
-    if (!Number.isFinite(value)) bar.classList.add("unavailable");
-    if (Number.isFinite(value) && value >= 90) bar.classList.add("high-use");
-    parent.append(row,bar);
+  const live = [];
+  $("#servers-title").dataset.count = report.sources.length ? report.sources.length + " 台" : "";
+  if (report.sources.length) {
+    const labels = node("div","server-head matrix-labels");
+    for (const label of ["主机","新鲜度","CPU / 可用内存","GPU 负载与显存","进程归属"]) labels.append(node("span","",label));
+    container.append(labels);
   }
   for (const source of [...report.sources].sort((a,b) => Number(a.host)-Number(b.host))) {
-    const r = source.resources, card = node("article", "server-card");
+    const r = source.resources, card = node("article","server-card");
     const fresh = resourceFresh(source, report.generated_at);
-    const head = node("div", "server-head");
+    const head = node("div","server-head");
     const heading = node("h3");
     function toggleHost() {
       const select = $("#host");
@@ -166,81 +251,90 @@ function drawServers() {
     }
     const hostButton = button("服务器 " + source.host, toggleHost, "host-filter");
     hostButton.title = "筛选这台机器的批次";
-    heading.append(hostButton);
-    head.append(heading,node("span",fresh ? "resource-live" : "resource-stale",fresh ? "实时" : "暂无新数据"));
     card.dataset.host = source.host;
     card.addEventListener("click", event => {
-      if (!event.target.closest("button,details,a") && !window.getSelection()?.toString()) toggleHost();
+      if (!event.target.closest("button,details,a,.resource-detail") && !window.getSelection()?.toString()) toggleHost();
     });
+    const age = Math.max(0,Math.floor((Date.parse(report.generated_at) - Date.parse(r?.observed_at))/1000));
+    const freshness = node("span",fresh ? "resource-live" : "resource-stale",
+      fresh ? (age < 60 ? age+" 秒前" : Math.floor(age/60)+" 分前") : "暂无新数据");
+    freshness.title = "最后采样 " + date(r?.observed_at);
+    head.append(heading,freshness);
     card.append(head);
-    if (!r) { card.append(node("p","","等待首次资源采集")); container.append(card); continue; }
+    container.append(card);
+    if (!r) {
+      heading.append(hostButton);
+      head.append(node("span","muted no-sample","等待首次资源采集"));
+      continue;
+    }
+
+    const gpus = Array.isArray(r.gpus) ? r.gpus.filter(gpu => gpu && typeof gpu === "object") : [];
+    if (fresh) live.push(...gpus);
+    const detail = node("div","resource-detail");
+    const disclosure = button("",() => setExpanded(detail.hidden),"host-toggle");
+    disclosure.setAttribute("aria-label","服务器 " + source.host + " 资源明细");
+    function setExpanded(show) {
+      detail.hidden = !show;
+      disclosure.setAttribute("aria-expanded",String(show));
+      card.classList.toggle("expanded",show);
+    }
+    setExpanded(expanded.has(source.host));
+    const identity = node("span","host-name");
+    identity.append(hostButton);
+    const models = [...new Set(gpus.map(gpu => gpu.name || "—"))];
+    const modelLabel = models.length === 1 ? gpus.length+" × "+models[0] : models.join(" / ");
+    if (gpus.length) {
+      const model = node("span","muted",modelLabel);
+      model.title = modelLabel;
+      identity.append(model);
+    }
+    heading.append(disclosure,identity);
+    const cpu = node("span","cpu-memory",percent(r.cpu?.percent)+" / "+memorySize(r.memory?.available_bytes));
+    const distribution = node("div","distribution");
+    if (gpus.length) {
+      const bars = node("div","gpu-loads");
+      for (const gpu of gpus) {
+        const label = "GPU "+gpu.index+" · "+percent(gpu.percent);
+        const bar = meter(label,gpu.percent);
+        bar.title = label;
+        bars.append(bar);
+      }
+      const stats = capacity(gpus);
+      distribution.append(bars,node("span","",stats.free === null ? "—" : "余 "+gib(stats.free)));
+      detail.append(node("p","gpu-capacity",(fresh ? "" : "上次采样 · ") + stats.label));
+    } else distribution.textContent = Array.isArray(r.gpus) ? "未检测到 GPU" : "—";
+    const who = gpus.length && gpus.every(gpu => Array.isArray(gpu.processes))
+      ? owners(gpus.flatMap(gpu => gpu.processes)) || "无计算进程" : "—";
+    const users = node("span","gpu-owners",who);
+    users.title = who;
+    head.append(cpu,distribution,users);
+
     const warnings = [];
-    const gpus = Array.isArray(r.gpus) ? r.gpus.filter(gpu => gpu && typeof gpu === "object") : null;
-    if (gpus?.some(gpu => gpu.temperature >= 80)) warnings.push("高温 GPU");
+    if (gpus.some(gpu => gpu.temperature >= 80)) warnings.push("高温 GPU");
     if (r.memory?.percent >= 90) warnings.push("高内存");
     if (r.cpu?.cores > 0 && r.cpu.load?.[0] > r.cpu.cores) warnings.push("高 CPU 负载");
     if (warnings.length) {
-      const group = node("p","resource-warnings");
-      group.append(...warnings.map(label => node("span","warning-pill",label)));
-      card.append(group);
+      card.append(node("p","resource-warnings",warnings.join(" · ")));
     }
-    meter(card,"CPU · " + (r.cpu?.cores ?? "—") + " 核",r.cpu?.percent,percent(r.cpu?.percent));
-    meter(card,"内存",r.memory?.percent,gib(r.memory?.used_bytes) + " / " + gib(r.memory?.total_bytes) + " GiB");
-    if (Array.isArray(r.cpu?.load) && r.cpu.load.every(Number.isFinite)) card.append(node("p","resource-muted","负载 1 / 5 / 15 分钟：" + r.cpu.load.map(v=>v.toFixed(1)).join(" / ")));
-    if (gpus) {
-      if (!gpus.length) card.append(node("p","resource-muted","未检测到 GPU"));
-      let idle = 0, usable = 0;
-      for (const gpu of gpus) {
-        const capacity = gpuCapacity(gpu);
-        idle += Number(capacity.idle);
-        usable += Number(capacity.usable);
-        if (fresh) freeMiB += capacity.free;
-        const block = node("div","gpu-resource");
-        block.append(node("h4","","GPU " + gpu.index + " · " + gpu.name));
-        const used = Number.isFinite(gpu.used_mib) ? (gpu.used_mib/1024).toFixed(1) : "—";
-        const total = Number.isFinite(gpu.total_mib) ? (gpu.total_mib/1024).toFixed(1) : "—";
-        meter(block,"显存",Number.isFinite(gpu.used_mib) && gpu.total_mib>0 ? 100*gpu.used_mib/gpu.total_mib : null,used+" / "+total+" GiB");
-        block.append(node("p","resource-muted","GPU 利用率 "+percent(gpu.percent)+" · "+(gpu.temperature ?? "—")+" °C"));
-        if (Array.isArray(gpu.processes)) {
-          if (!gpu.processes.length) block.append(node("p","resource-muted","未发现计算进程（可能仍有图形或驱动占用）"));
-          else {
-            const owners = [...new Set(gpu.processes.map(p=>p.user || "归属未知"))];
-            block.append(node("p","gpu-owners",owners.join("、") + " · " + gpu.processes.length + " 个计算进程"));
-            const details = node("details","gpu-processes");
-            details.dataset.key = source.host + ":" + gpu.index;
-            details.open = opened.has(details.dataset.key);
-            const summary = node("summary","","查看占用进程");
-            details.append(summary);
-            for (const process of gpu.processes) {
-              const entry=node("div","gpu-process");
-              const line=node("div","resource-line");
-              line.append(node("strong","",process.user || "归属未知"),node("span","",Number.isFinite(process.used_mib) ? (process.used_mib/1024).toFixed(2)+" GiB" : "显存未知"));
-              entry.append(line,node("p","resource-muted","PID "+process.pid+" · "+process.program));
-              if (process.owner_status) entry.append(node("p","resource-muted",process.owner_status));
-              details.append(entry);
-            }
-            block.append(details);
-          }
-        } else block.append(node("p","resource-stale","计算进程明细暂不可用"));
-        card.append(block);
-      }
-      if (fresh) {
-        gpuCount += gpus.length;
-        idleCount += idle;
-        usableCount += usable;
-      }
-      if (gpus.length) {
-        const capacity = node("p","gpu-capacity",(fresh ? "" : "上次采样 · ") + capacityLabel(idle,gpus.length,usable));
-        capacity.title = "空闲表示无计算进程且利用率低于 5%。可用张数按剩余显存计。";
-        head.after(capacity);
-      }
-    } else card.append(node("p","resource-stale","GPU 数据暂不可用"));
-    if (Array.isArray(r.errors) && r.errors.length) card.append(node("p","resource-stale",r.errors.join(" · ")));
-    card.append(node("p","resource-time",(fresh ? "采样 " : "最后采样 ")+date(r.observed_at)));
-    container.append(card);
+    if (r.errors?.length) card.append(node("p","resource-stale resource-errors",r.errors.join(" · ")));
+    const load = Array.isArray(r.cpu?.load) ? r.cpu.load.map(v => Number.isFinite(v) ? v.toFixed(1) : "—").join(" / ") : "—";
+    detail.append(node("p","mobile-sample","CPU "+percent(r.cpu?.percent)+" · 可用内存 "+memorySize(r.memory?.available_bytes)+
+      (gpus.length ? " · "+modelLabel : "")));
+    detail.append(node("p","resource-time","采样 "+date(r.observed_at)+" · CPU "+(r.cpu?.cores ?? "—")+" 核 · 负载 (1/5/15 分) "+load+
+      " · 内存已用 "+memorySize(r.memory?.used_bytes)+" / "+memorySize(r.memory?.total_bytes)+" ("+percent(r.memory?.percent)+")"));
+    if (gpus.length) {
+      const labels = node("div","gpu-resource matrix-labels");
+      for (const label of ["设备","显存占用","利用率","温度","用户 / 进程"]) labels.append(node("span","",label));
+      detail.append(labels);
+      for (const gpu of gpus) detail.append(gpuRow(source.host,gpu,opened));
+    }
+    card.append(detail);
   }
   updateServerFilter();
-  $("#resource-summary").textContent = capacityLabel(idleCount,gpuCount,usableCount) + " · 剩余显存 " + (freeMiB/1024).toFixed(1) + " GiB（实时合计）";
+  const summary = $("#resource-summary");
+  const stats = capacity(live);
+  summary.textContent = live.length ? stats.label + " · 剩余显存 " + gib(stats.free) + "（实时合计）" : "暂无实时 GPU 数据";
+  summary.title = "空闲表示无计算进程且利用率低于 5%。可用张数按剩余显存计。";
 }
 
 function markupReport() {
@@ -256,8 +350,9 @@ function markupReport() {
     tile.append(node("span","",label),node("strong","",number.format(counts[key])));
     stat.append(tile);
   }
-  $("#connection").textContent = counts.unhealthy_sources ? counts.unhealthy_sources + " 台采集异常" : report.sources.length + " 台采集在线";
-  $("#connection-dot").className = "dot " + (counts.unhealthy_sources ? "warn" : "good");
+  $("#connection").textContent = !report.sources.length ? "暂无采集源"
+    : counts.unhealthy_sources ? counts.unhealthy_sources + " 台采集异常" : report.sources.length + " 台采集在线";
+  $("#connection-dot").className = !report.sources.length ? "dot" : counts.unhealthy_sources ? "dot warn" : "dot good";
   $("#updated").textContent = "更新于 " + date(report.generated_at) + " · 北京时间";
   drawRows();
   drawRail();
@@ -277,13 +372,17 @@ function recordState(item) {
 function stateBadge(item) {
   const label = recordState(item);
   if (label === states[item.liveness]) return pill(item.liveness);
-  return label === states[item.summary.status] ? pill(item.summary.status) : node("strong","closure-label",label);
+  if (label === states[item.summary.status]) return pill(item.summary.status);
+  const state = node("strong","state closure-label");
+  state.append(node("i","dot"),node("span","",label));
+  return state;
 }
-function heartbeatLabel(minutes) {
+function heartbeatLabel(minutes, compact = false) {
   if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "刚刚收到心跳";
   const age = minutes >= 1440 ? Math.floor(minutes / 1440) + " 天" :
     minutes >= 60 ? Math.floor(minutes / 60) + " 小时" : minutes + " 分钟";
-  return age + "前最后心跳";
+  return age + (compact ? "前" : "前最后心跳");
 }
 function shownByView(item, category) {
   const d = item.disposition;
@@ -393,6 +492,7 @@ function drawRows() {
   const currentFocus = document.activeElement;
   const lastFocus = currentFocus?.dataset.batch;
   const result = $("#results");
+  const opened = openDetails(result,".quick-actions");
   result.replaceChildren();
   if (!rows.length) {
     const message = {pinned:"在批次详情中可以添加关注。",trash:"回收站为空。",resolved:"当前筛选下暂无已解决记录。"};
@@ -402,7 +502,7 @@ function drawRows() {
   const table = node("table","runs research-runs");
   table.setAttribute("aria-label","研究批次与进展");
   const heading = table.createTHead().insertRow();
-  for (const [label,klass] of [["研究批次","title-col"],["做到哪一步","state-col"],["完成口径","progress-col"],
+  for (const [label,klass] of [["研究批次","title-col"],["状态 / 心跳","state-col"],["进度","progress-col"],
                                ["机器","host-col"],[historical() ? "记录时间" : "最近变化","time-col"]]) {
     const cell = node("th",klass,label);
     cell.scope = "col";
@@ -426,41 +526,56 @@ function drawRows() {
       const link = internalBatchLink(item.id,item.title,"row-link");
       if (lastFocus === item.id) toFocus = link;
       const tag = item.execution_of ? " · 执行回合" : "";
-      title.append(link,node("span","row-meta",item.project + tag + (item.review.pinned ? " · 已关注" : "")));
-      if (!item.execution_of) title.append(node("span","question",item.research.question));
-      if (item.duplicate_of) title.append(node("span","duplicate-badge","已有更新同名批次"));
-      if (item.disposition.visibility === "visible" && !item.archived) title.append(rowActions(item));
+      link.title = item.title;
+      const identity = node("div","identity");
+      const meta = node("span","row-meta",item.project + tag + (item.review.pinned ? " · 已关注" : ""));
+      if (item.duplicate_of) meta.append(node("span","duplicate-badge","已有更新同名批次"));
+      else if (!item.execution_of && item.research.question) meta.append(node("span","question",item.research.question));
+      const description = node("div","batch-name");
+      description.append(link,meta);
+      identity.append(description);
+      if (item.disposition.visibility === "visible" && !item.archived) {
+        const quick = node("details","quick-actions");
+        quick.dataset.key = item.id;
+        quick.open = opened.has(item.id);
+        const trigger = node("summary","button","···");
+        trigger.setAttribute("aria-label",item.title+" 快捷处置");
+        quick.append(trigger,rowActions(item));
+        identity.append(quick);
+      }
+      title.append(identity);
       const indicator = row.insertCell();
       indicator.className = "state-col";
       indicator.append(stateBadge(item));
-      if (item.liveness === "stalled") indicator.append(node("span","row-meta",heartbeatLabel(item.heartbeat_age_minutes)));
-      if (item.liveness === "live" && !["running","submitted"].includes(item.summary.status))
-        indicator.append(node("span","row-meta",states[item.summary.status]));
-      const progressText = item.liveness === "stalled" && item.research.progress
-        ? "末次回报 · " + item.research.progress : item.research.progress;
-      indicator.append(node("p","row-context",item.disposition.reason || progressText));
-      if (item.disposition.resolved && item.disposition.resolution_type)
-        indicator.append(node("p","next-line",resolutionLabels[item.disposition.resolution_type]));
-      if (item.live_execution && finished.has(item.summary.status))
-        indicator.append(node("p","row-meta",item.live_execution + " 个执行回合实时运行中"));
+      const heartbeat = heartbeatLabel(item.heartbeat_age_minutes,item.liveness === "live");
+      const reason = item.attention.open && item.attention.reasons[0];
+      const brief = {feedback:"等待执行回报",quiet:"长时间无变化，待核对",source:"采集异常",unknown:"状态待核对"};
       const next = item.review.next_action || item.research.next;
-      if (next && !item.disposition.resolved && item.disposition.visibility === "visible" &&
-          (!finished.has(item.summary.status) || item.attention.open))
-        indicator.append(node("p","next-line","下一步 · " + next));
-      if (item.attention.open && !item.attention.reasons[0].code.startsWith("research:") &&
-          !["failed","blocked","stalled"].includes(item.attention.reasons[0].code)) {
-        const reason = item.attention.reasons[0];
-        const brief = {feedback:"等待执行回报",quiet:"长时间无变化，待核对",source:"采集异常",unknown:"状态待核对"};
-        indicator.append(node("p","reason",brief[reason.code] || reason.label));
+      const context = [
+        item.liveness === "stalled" && heartbeat,
+        reason && (brief[reason.code] || reason.label),
+        item.disposition.resolved && resolutionLabels[item.disposition.resolution_type],
+        item.disposition.reason,
+        item.live_execution && finished.has(item.summary.status) && item.live_execution + " 个执行回合实时运行中",
+        item.liveness === "live" && heartbeat,
+        next && !item.disposition.resolved && item.disposition.visibility === "visible" && "下一步 · " + next,
+        item.research.progress
+      ].filter(Boolean);
+      if (context.length) {
+        const line = node("span","row-meta",context[0]);
+        line.title = context.join(" · ");
+        indicator.append(line);
       }
       const progress = row.insertCell();
       progress.className = "progress-col";
       if (item.research.decision) {
         progress.append(node("span","scope-unit",item.research.decision));
       } else {
-        progress.append(node("span","counter",amount(item.summary)));
-        if (item.research.unit) progress.append(node("span","scope-unit",item.research.unit));
+        const counter = node("span","counter",amount(item.summary).replaceAll(" ",""));
+        if (item.research.unit) counter.append(node("span","scope-unit",item.research.unit));
+        progress.append(counter);
       }
+      progress.title = item.research.decision || [amount(item.summary),item.research.unit].filter(Boolean).join(" ");
       if (item.summary.total > 0 && Number.isInteger(item.summary.done)) {
         const bar = node("progress");
         bar.max = item.summary.total;
@@ -470,7 +585,7 @@ function drawRows() {
       }
       const host = row.insertCell();
       host.className = "host-col mono";
-      host.textContent = batchHosts(item).join(" / ");
+      host.textContent = host.title = batchHosts(item).join(" / ") || "—";
       const time = row.insertCell();
       time.className = "time-col mono";
       time.textContent = date(historical() ? item.history_time : item.last_change);
@@ -664,6 +779,7 @@ function reviewForm(item) {
   form.addEventListener("submit",event => { event.preventDefault(); submit(null); });
   async function submit(action) {
     const id = item.id;
+    const focusedBeforeSave = wrapper.contains(document.activeElement);
     save.disabled = true;
     if (ack) ack.disabled = true;
     error.textContent = "";
@@ -675,10 +791,12 @@ function reviewForm(item) {
       load();
       const updated = (await fetchReport(id)).batches[0];
       if (dialog.open && selectedId === id) {
-        const focus = document.activeElement;
+        // Disabling the focused submit button can move focus to the document.
+        const restore = wrapper.contains(document.activeElement) ||
+          (focusedBeforeSave && document.activeElement === document.body);
         const replacement = reviewForm(updated);
         wrapper.replaceWith(replacement);
-        if (wrapper.contains(focus)) $(".primary",replacement)?.focus({preventScroll:true});
+        if (restore) $(".primary",replacement)?.focus({preventScroll:true});
         paintReasons(updated);
       }
       toast("已保存");
@@ -692,6 +810,10 @@ function reviewForm(item) {
   return wrapper;
 }
 function paintReasons(item) {
+  const next = $(".detail-next",dialog);
+  const action = item.review.next_action || item.research.next;
+  next.hidden = !action;
+  next.textContent = action ? "下一步 · " + action : "";
   const area = $("#detail-alert");
   area.replaceChildren();
   area.hidden = !item.attention.reasons.length;
@@ -792,7 +914,7 @@ function researchDetails(item) {
   const part = section("研究进展");
   const summary = node("dl","research-summary");
   for (const [label,text] of [["研究问题",research.question],["目前进展",research.progress],
-                              ["下一步",research.next],["交付物",research.deliverable]]) {
+                              ["研究计划",item.review.next_action && research.next !== item.review.next_action && research.next],["交付物",research.deliverable]]) {
     if (text) summary.append(node("dt","",label),node("dd","",text));
   }
   part.append(summary);
@@ -845,13 +967,15 @@ function drawDetail(item) {
   dialog.setAttribute("aria-labelledby",heading.id);
   const alert = node("div","detail-alert");
   alert.id = "detail-alert";
-  content.replaceChildren(heading,node("p","lede",item.purpose),alert);
-  paintReasons(item);
+  const next = node("p","detail-next");
   const meta = node("div","detail-meta");
   meta.append(stateBadge(item),node("span","mono",item.hosts.join(" / ")),
     node("span","mono","近 1 小时 " + delta(item.velocity.hour)),
     node("span","mono","近 24 小时 " + delta(item.velocity.day)));
-  content.append(meta,researchDetails(item));
+  const heartbeat = heartbeatLabel(item.heartbeat_age_minutes);
+  if (heartbeat) meta.append(node("span","",heartbeat));
+  content.replaceChildren(heading,meta,next,alert,node("p","lede",item.purpose),researchDetails(item));
+  paintReasons(item);
   const controls = section("记录处置");
   const menu = dispositionControl(item,"",item.disposition,"解决、归档或移入回收站");
   menu.id = "batch-disposition";
@@ -982,9 +1106,26 @@ function switchView(view) {
 }
 for (const tab of document.querySelectorAll("[data-filter]"))
   tab.addEventListener("click",() => switchView(tab.dataset.filter));
-document.addEventListener("pointerdown",() => { inputIsKeyboard = false; },{capture:true});
+const exportMenu = $("#export-menu");
+function closeExport() {
+  exportMenu.open = false;
+  $("summary",exportMenu).focus();
+}
+document.addEventListener("pointerdown",event => {
+  inputIsKeyboard = false;
+  if (exportMenu.open && !exportMenu.contains(event.target)) exportMenu.open = false;
+},{capture:true});
+exportMenu.addEventListener("focusout",event => {
+  if (event.relatedTarget && !exportMenu.contains(event.relatedTarget)) exportMenu.open = false;
+});
 document.addEventListener("keydown",event => {
   inputIsKeyboard = true;
+  if (event.isComposing || event.defaultPrevented) return;
+  if (event.key === "Escape" && exportMenu.open && !dialog.open) {
+    event.preventDefault();
+    closeExport();
+    return;
+  }
   if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !dialog.open &&
       !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")) {
     event.preventDefault();
@@ -1009,7 +1150,7 @@ function download(format) {
   link.href = uri;
   link.click();
   setTimeout(() => URL.revokeObjectURL(uri),1500);
-  $("#export-menu").open = false;
+  closeExport();
 }
 $("#csv").addEventListener("click",() => download("csv"));
 $("#json").addEventListener("click",() => download("json"));
